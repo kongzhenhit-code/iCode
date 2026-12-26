@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from chrys.service.rsi import ledger_check
 from chrys.service.rsi.dataset import RsiCase, RsiDataset, parse_dataset
 from chrys.service.rsi.errors import RsiBadRequest, RsiDatasetInvalid
 from chrys.service.rsi.route_check import solve_route, validate_route_source
@@ -76,10 +77,16 @@ def _match(data: dict[str, Any], **fields: Any) -> None:
 def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
     """Verify dispatch and the original decision without seeing the expected answer."""
     spec = trace.get("spec")
+    legacy_ledger = "ledger_instruction_version" not in trace
+    if not legacy_ledger:
+        _match(trace, solver="ledger", ledger_instruction_version=ledger_check.LEDGER_INSTRUCTION_VERSION)
     if len(prompt) <= 32_768 and len(draft) <= 16_384 and draft.strip():
         for name, solve in OPERATIONS:
             try:
-                answer, reason = solve(prompt, draft)
+                if name == "ledger" and legacy_ledger:
+                    answer, reason = ledger_check.solve_ledger(prompt, draft, legacy=True)
+                else:
+                    answer, reason = solve(prompt, draft)
             except ValueError, OverflowError, RecursionError:
                 continue
             _match(trace, solver=name, reason=reason, extra_calls=0)

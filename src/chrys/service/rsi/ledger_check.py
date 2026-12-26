@@ -15,6 +15,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+LEDGER_INSTRUCTION_VERSION = 2
+
 _COLUMNS = {
     "id": ("流水号", "单号", "订单号", "交易号", "编号"),
     "version": ("版本号", "版本", "版次"),
@@ -128,7 +130,7 @@ def _group_template(text: str, k: int) -> tuple[str, str]:
     return "{group}" + left + "{winners}" + right + "{score}", ranks[1] if k > 1 else "+"
 
 
-def _chinese(prompt: str) -> dict[str, object]:
+def _chinese(prompt: str, *, legacy: bool) -> dict[str, object]:
     lines = [line.strip() for line in prompt.splitlines() if line.strip()]
     end = len(lines)
     while end and re.fullmatch(rf"{_NAME}(?:\s+{_NAME}){{6}}", lines[end - 1]):
@@ -142,6 +144,7 @@ def _chinese(prompt: str) -> dict[str, object]:
     seen = []
     columns = []
     halfwidth = False
+    total_format = None
     for raw in re.split(r"[。,;\uff0c\uff1b]", header.rstrip("。;\uff1b")):
         part = unicodedata.normalize("NFKC", raw)
         column_match = re.fullmatch(r'(?:每行字段为|每行是|列:|表头:)(?:“([^”]+)”|"([^"]+)"|(.+))', part.strip())
@@ -150,6 +153,15 @@ def _chinese(prompt: str) -> dict[str, object]:
             columns = [_ALIASES.get(c, "") for c in fields.split()]
             continue
         clause = "".join(part.split())
+        if not legacy and clause in ("不回退到旧版", "不回退旧版本"):
+            continue
+        if not legacy and total_format is None:
+            if clause == "总净额只写数字":
+                total_format = "数值"
+                continue
+            if match := re.fullmatch(r'总净额(?:写成|格式为)(?:“([^”]+)”|"([^"]+)")', raw.strip()):
+                total_format = match[1] or match[2]
+                continue
         if re.fullmatch(_NOTES, clause):
             halfwidth |= clause in ("标点为半角", "标点均为半角")
             continue
@@ -174,6 +186,12 @@ def _chinese(prompt: str) -> dict[str, object]:
         raise ValueError("Top K differs from the score definition")
     template = parsed["group_template"]
     group, join = _group_template(unicodedata.normalize("NFKC", template) if halfwidth else template, k)
+    total = "{total}"
+    if total_format is not None:
+        literal = unicodedata.normalize("NFKC", total_format) if halfwidth else total_format
+        if not re.fullmatch(r"(?:(?:合计|总净额)[:=])?数值", literal):
+            raise ValueError("Unsupported total template")
+        total = literal.removesuffix("数值") + "{total}"
     sep = {"竖线": "|", "分号": ";", "逗号": ","}.get(parsed["sep"], parsed["sep"])
     return {
         "schema": "ledger_v1",
@@ -184,15 +202,15 @@ def _chinese(prompt: str) -> dict[str, object]:
         "group_order": _order(parsed["groups"]),
         "customer_order": _order(parsed["customers"]),
         "top_k": k,
-        "output": {"group": group, "join": join, "sep": sep, "total": "{total}"},
+        "output": {"group": group, "join": join, "sep": sep, "total": total},
         "group_count": _count(parsed["ng"]) if parsed["ng"] else None,
         "segments": _count(parsed["segments"]) if parsed["segments"] != "各" else None,
     }
 
 
-def _read(prompt: str) -> dict[str, object]:
+def _read(prompt: str, *, legacy: bool) -> dict[str, object]:
     if not prompt.lstrip().startswith("{"):
-        return _chinese(prompt)
+        return _chinese(prompt, legacy=legacy)
     try:
         obj = json.loads(prompt, object_pairs_hook=_unique)
     except RecursionError as exc:
@@ -244,11 +262,11 @@ def _totals(spec: dict[str, object]) -> dict[str, dict[str, int]]:
     return totals
 
 
-def solve_ledger(prompt: str, draft: str) -> tuple[str, str]:
+def solve_ledger(prompt: str, draft: str, *, legacy: bool = False) -> tuple[str, str]:
     """Validate inputs and rank independently. Refuse unknown rules or underfilled groups."""
     if not isinstance(prompt, str) or not isinstance(draft, str) or len(prompt) > 32768 or len(draft) > 16384:
         raise ValueError("Invalid or oversized input")
-    spec = _read(prompt)
+    spec = _read(prompt, legacy=legacy)
     layout = _layout(spec.get("output", _DEFAULT))
     groups = {name: i for i, name in enumerate(_names(spec["group_order"], 128))}
     customers = {name: i for i, name in enumerate(_names(spec["customer_order"], 512))}
