@@ -13,6 +13,7 @@ letters|total...|score. No candidate response is used to build the search space.
 
 from __future__ import annotations
 
+import csv
 import json
 import re
 import unicodedata
@@ -137,23 +138,108 @@ def _quantifier(mode: str, number: str, upper: int) -> list[int]:
     return [0 if mode == "至多" else n, upper if mode == "至少" else n]
 
 
-def _prose(prompt: str) -> dict[str, object]:
+def _cells(line: str, separator: str) -> list[str]:
+    if separator == ",":
+        try:
+            fields = next(csv.reader([line], strict=True, skipinitialspace=True))
+        except csv.Error as exc:
+            raise ValueError("invalid selection CSV") from exc
+    else:
+        fields = line.removeprefix("|").removesuffix("|").split("|")
+    values = [field.strip(" ") for field in fields]
+    if any(not value or re.search(r"\s", value) for value in values):
+        raise ValueError("expected nonempty single-token selection cells")
+    return values
+
+
+def _check_markdown(lines: list[str], width: int) -> None:
+    framed = lines[0].startswith("|")
+    if any((line.startswith("|"), line.endswith("|")) != (framed, framed) for line in lines):
+        raise ValueError("inconsistent selection Markdown borders")
+    alignment = _cells(lines[1], "|") if len(lines) > 1 else []
+    if len(alignment) != width or not all(re.fullmatch(":?-{3,}:?", cell) for cell in alignment):
+        raise ValueError("invalid selection Markdown alignment")
+
+
+def _explicit_rows(lines: list[str], separator: str) -> tuple[list[str], list[str]]:
+    names = _cells(lines[0], separator)
+    if not 3 <= len(names) <= _MAX_RESOURCES + 2:
+        raise ValueError("invalid selection header width")
+    start = 1
+    if separator == "|":
+        _check_markdown(lines, len(names))
+        start += 1
+    rows = []
+    for line in lines[start:]:
+        cells = _cells(line, separator)
+        if len(cells) != len(names):
+            raise ValueError("inconsistent selection width")
+        rows.append(" ".join(cells))
+    return names, rows
+
+
+def _table_lines(prompt: str, *, legacy: bool) -> tuple[str, list[str], list[str]]:
+    # Only normalize the prose. Explicit cells keep their original delimiters and contents.
+    if not legacy:
+        raw = [line.strip(" ") for line in prompt.splitlines() if line.strip()]
+        for i, line in enumerate(raw[:33]):
+            if match := re.match(r'\|? *"?(?:项目)?代号"? *([,|])', line):
+                names, rows = _explicit_rows(raw[i:], match[1])
+                rules = unicodedata.normalize("NFKC", " ".join(raw[:i]))
+                if re.search(r"\d\s+\d", rules):
+                    raise ValueError("split number in selection rules")
+                return rules, names, rows
+    return _plain_lines(prompt)
+
+
+def _plain_lines(prompt: str) -> tuple[str, list[str], list[str]]:
     lines = [line.strip() for line in unicodedata.normalize("NFKC", prompt).splitlines() if line.strip()]
     split = next((i for i, line in enumerate(lines) if re.match(r"[A-Z]\s+[0-9]", line)), 0)
-    if split == 0 or split > 32 or len(lines) - split > _MAX_ITEMS:
-        raise ValueError("expected text and bounded table")
+    if not 1 <= split <= 32:
+        raise ValueError("expected selection rules and table")
+    return "".join(lines[:split]), [], lines[split:]
+
+
+def _item_rows(rows: list[str]) -> list[list[str | int]]:
+    if not 1 <= len(rows) <= _MAX_ITEMS:
+        raise ValueError("expected bounded selection table")
     items = []
-    for line in lines[split:]:
+    for line in rows:
         if not re.fullmatch(r"[A-Z](?:\s+[0-9]{1,8}){1,4}\s+-?[0-9]{1,8}", line):
             raise ValueError("invalid table row")
         name, *values = line.split()
         items.append([name, *map(int, values)])
-    header = "".join("".join(lines[:split]).split())
+    return items
+
+
+def _declared_resources(declaration: re.Match[str], names: list[str]) -> list[str]:
+    """Match headings literally before canonicalizing resource aliases for constraints."""
+    resources = _COLUMNS.findall(declaration[2])
+    score = (declaration[3] or "") + declaration[4]
+    if names and names != [declaration[1], *resources, score]:
+        raise ValueError("selection header disagrees with declared columns")
+    return [_resource(x) for x in resources]
+
+
+def _validate_layout(
+    columns: list[str], output: list[str], capacities: dict[str, int], scores: set[str], *, explicit: bool
+) -> None:
+    if not columns or columns != output or len(set(columns)) != len(columns) or set(columns) != capacities.keys():
+        raise ValueError("inconsistent resource columns")
+    if explicit and len(scores) != 1:
+        raise ValueError("conflicting selection score names")
+
+
+def _prose(prompt: str, *, legacy: bool) -> dict[str, object]:
+    instructions, names, rows = _table_lines(prompt, legacy=legacy)
+    items = _item_rows(rows)
+    header = "".join(instructions.split())
     if len(header) > 2048:
         raise ValueError("rules too long")
     data: dict[str, object] = {"schema": "selection_v1", "items": items}
     capacities: dict[str, int] = {}
     columns: list[str] = []
+    scores: set[str] = set()
     output: list[str] = []
     priorities: list[str] = []
     groups = []
@@ -179,11 +265,12 @@ def _prose(prompt: str) -> dict[str, object]:
         elif re.fullmatch(r"不可拆分|不能拆分|不允许拆分", rule):
             once("indivisible")
         elif m := re.fullmatch(
-            rf'(?:每行(?:依次)?为)?[“"]?(?:项目)?代号、?(?:所需)?((?:(?:{_RESOURCE})、?){{1,4}})(?:基础)?(?:{_SCORE})[”"]?(?:如下)?',
+            rf'(?:每行(?:依次)?为)?[“"]?((?:项目)?代号)、?(?:所需)?((?:(?:{_RESOURCE})、?){{1,4}})(基础)?({_SCORE})[”"]?(?:如下)?',
             rule,
         ):
             once("columns")
-            columns = [_resource(x) for x in _COLUMNS.findall(m[1])]
+            columns = _declared_resources(m, names)
+            scores.add(m[4])
         elif m := re.fullmatch(rf"(?:本期)?容量(?:共|为)?({_AMOUNT})({_RESOURCE})", rule):
             key = _resource(m[2])
             once("cap:" + key)
@@ -207,20 +294,24 @@ def _prose(prompt: str) -> dict[str, object]:
             once("adjustments")
         elif m := re.fullmatch(rf"同时选({_SET})(加|扣|减)({_AMOUNT})分", rule):
             bonuses.append([m[1][::2], _amount(m[3]) * (1 if m[2] == "加" else -1)])
-        elif re.fullmatch(rf"最大化总(?:{_SCORE})(?:\(含加减分\))?", rule):
+        elif m := re.fullmatch(rf"最大化总({_SCORE})(?:\(含加减分\))?", rule):
             once("maximize")
+            scores.add(m[1])
         elif m := re.fullmatch(
-            rf"(?:(?:若)?同(?:{_SCORE})(?:则)?(?:先选|优先)|再选)总?({_RESOURCE})(?:较低者|更少的组合|最少者)", rule
+            rf"(?:(?:若)?同({_SCORE})(?:则)?(?:先选|优先)|再选)总?({_RESOURCE})(?:较低者|更少的组合|最少者)", rule
         ):
-            priorities.append(_resource(m[1]))
+            if m[1]:
+                scores.add(m[1])
+            priorities.append(_resource(m[2]))
         elif re.fullmatch(
             r"(?:仍相同|再同|仍同)则选(?:项目)?(?:字母)?升序拼接(?:的代号串中|后)?字典序最小(?:者|的组合)", rule
         ):
             once("lexical")
         elif m := re.fullmatch(
-            rf'只输出[“"](?:升序)?(?:项目)?(?:字母|代号)串((?:\|总?(?:{_RESOURCE})){{1,4}})\|总(?:{_SCORE})[”"]', rule
+            rf'只输出[“"](?:升序)?(?:项目)?(?:字母|代号)串((?:\|总?(?:{_RESOURCE})){{1,4}})\|总({_SCORE})[”"]', rule
         ):
             once("output")
+            scores.add(m[2])
             output = [_resource(x) for x in _COLUMNS.findall(m[1])]
         elif not re.fullmatch(
             r"(?:项目)?按字母升序|代号间不分隔|(?:其他)?分隔符为半角竖线|半角分隔|数字用不补零的十进制整数|无空格或解释",
@@ -229,8 +320,7 @@ def _prose(prompt: str) -> dict[str, object]:
             raise ValueError("unsupported selection clause")
     if not {"columns", "binary", "maximize", "lexical", "output"} <= seen:
         raise ValueError("incomplete selection rules")
-    if not columns or columns != output or len(set(columns)) != len(columns) or set(columns) != capacities.keys():
-        raise ValueError("inconsistent resource columns")
+    _validate_layout(columns, output, capacities, scores, explicit=bool(names))
     if not priorities or (bonuses and "adjustments" not in seen):
         raise ValueError("ambiguous score policy")
     data.update(
@@ -269,12 +359,16 @@ def _render(names: str, usage: tuple[int, ...], score: int) -> str:
     return "|".join((names, *map(str, usage), str(score)))
 
 
-def solve_selection(prompt: str, draft: str) -> tuple[str, str]:
+def solve_selection(prompt: str, draft: str, *, legacy: bool = False) -> tuple[str, str]:
     """Select a bounded optimum, then diagnose the submitted text independently."""
     if not isinstance(prompt, str) or len(prompt) > 16_384 or not isinstance(draft, str) or len(draft) > 8192:
         raise ValueError("invalid selection input")
     try:
-        raw = json.loads(prompt, object_pairs_hook=_unique) if prompt.lstrip().startswith("{") else _prose(prompt)
+        raw = (
+            json.loads(prompt, object_pairs_hook=_unique)
+            if prompt.lstrip().startswith("{")
+            else _prose(prompt, legacy=legacy)
+        )
     except RecursionError as exc:
         raise ValueError("excessive nesting") from exc
     p = _validate(raw)

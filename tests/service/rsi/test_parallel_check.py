@@ -167,7 +167,7 @@ async def test_schedule_uses_declared_columns_only_from_revision_three(separator
         lines = [f"| {line} |" for line in lines]
     prompt = _RULES + "\r\n".join(lines)
     answer, trace = await choose(prompt, policy="all")
-    assert (answer, trace.solver, trace.verifier_revision, trace.extra_calls) == ("2|1|41|-|0", "parallel", 4, 0)
+    assert (answer, trace.solver, trace.verifier_revision, trace.extra_calls) == ("2|1|41|-|0", "parallel", 5, 0)
     assert _recompute(prompt, "draft", asdict(trace)) == answer
     assert _recompute(prompt, "draft", dict(asdict(trace), verifier_revision=3)) == answer
     assert (await choose(prompt, answer))[1].reason == "verified"
