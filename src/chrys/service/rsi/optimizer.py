@@ -172,6 +172,8 @@ class EpochResult:
     dropped: bool = False
     # Some case could not run even after one retry; the candidate was not compared.
     inconclusive: bool = False
+    # Only a completed, verified full-suite comparison can establish this list.
+    regressed_case_ids: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +217,7 @@ class OptimizeResult:
                     "dropped": e.dropped,
                     "inconclusive": e.inconclusive,
                     "mutations": list(e.mutations),
+                    **({"regressed_case_ids": list(e.regressed_case_ids)} if e.regressed_case_ids is not None else {}),
                 }
                 for e in self.epochs
             ],
@@ -396,7 +399,7 @@ class OptimizeLoop:
                 )
                 continue
 
-            # Full-suite confirm before adopting (guards regressions on prior passes).
+            # The partial gate inherits prior passes. Only a full rerun can confirm them.
             confirmed = await evaluate(snap.profile, candidate_id, None)
             if confirmed.errored_count:
                 settle(
@@ -406,7 +409,12 @@ class OptimizeLoop:
                     summary=f"inconclusive: {confirmed.errored_count} case(s) could not run",
                 )
                 continue
-            adopted = confirmed.score > best_score
+            regressed_case_ids = None
+            if verification_policy is not None:
+                prior = {r.case_id for r in best_eval.records if r.passed}
+                retained = {r.case_id for r in confirmed.records if r.passed}
+                regressed_case_ids = tuple(sorted(prior - retained))
+            adopted = confirmed.score > best_score and not regressed_case_ids
             settle(
                 EpochResult(
                     epoch=epoch,
@@ -416,10 +424,11 @@ class OptimizeLoop:
                     total=confirmed.total_count,
                     adopted=adopted,
                     mutations=mutation_dicts,
+                    regressed_case_ids=regressed_case_ids,
                 ),
                 verdict="adopted" if adopted else "rejected",
                 best_after=confirmed.score if adopted else best_score,
-                summary=kinds,
+                summary=f"{kinds} (regressions={len(regressed_case_ids)})" if regressed_case_ids else kinds,
             )
             if adopted:
                 best_score = confirmed.score

@@ -110,6 +110,8 @@ icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m <model>
 {"schema":"stock_v1","customers":["P","Q"],"rows":["1 K:7:10 2 1","2 - 3 1"]}
 ```
 
+运行 `optimize --verified` 时，候选配置必须在完整评测中提高总分，并保留本次运行中当前最优配置已通过的所有用例，包括前几轮新增通过的用例。每轮完整复测结束后，`--json` 输出中的 `epochs[].regressed_case_ids` 会列出退步的用例 ID。空数组表示没有退步。被拒绝的候选不会替换当前最优配置。
+
 任务目录会按策略保存独立的最优配置。用相同的 `--verified` 选项运行 `install` 才能取出该策略的候选。导出的 YAML 只含助手配置，以后仍需在 RSI 命令中显式启用核验。普通对话不受影响。
 
 #### 用同一批原答比较策略
