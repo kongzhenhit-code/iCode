@@ -222,6 +222,10 @@ icode rsi delete rsi-<id>
 
 评测结果写入输出目录下的 `eval-<id>/scorecard.json` 与 `cases.jsonl`。
 
+## 用留出集比较候选配置
+
+本分支的 `playground/rsi/general-zh/` 提供六道示例题和独立的对比脚本。固定模型、评测集与判分规则，分别评测原版和候选版。将两份评分表传给 `python3 playground/rsi/general-zh/compare.py BASE/scorecard.json NEW/scorecard.json`。候选版默认需新增至少一道通过的题，同时没有单题退步，也没有增加重试总数。如果计划做四轮优化，可加 `--snapshot 候选目录 --epochs 4`，逐轮收紧允许的编辑数量。工具只提出复核建议。适用范围见该目录的 README。
+
 ## 演示样例：Rust 复数计算器
 
 iCode 源码仓库的 `playground/rsi/complex-calc/` 提供了一个完整的端到端样例（需克隆源码仓库，不在安装包内，运行环境需安装 `cargo`）：

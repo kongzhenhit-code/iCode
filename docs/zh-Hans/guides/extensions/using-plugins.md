@@ -2,6 +2,25 @@
 
 插件可以为 iCode 添加快捷指令、工具和智能体。例如，安装团队的代码评审插件后，你可以用一条指令生成评审摘要。
 
+## 在本分支中使用中文通用助手
+
+在本仓库根目录使用 iCode 0.42.0 运行以下命令。核对插件内容和当前工作目录后确认安装。
+
+```sh
+icode plugin install ./plugins/general-zh --scope workdir
+icode agent list
+icode -a kongzhenhit-code/general-zh:agent/general
+```
+
+首次启动按 F4 配置或选择模型。将下列示例中的文件名换成你的材料。
+
+- 输入 `/zh-brief 会议记录.md`，分别列出已定事项、提案与待办，标出缺失的负责人和期限。
+- 输入 `/zh-compare 方案甲.md 方案乙.md`，按统一标准比较，说明哪些条件会改变建议。
+
+这份配置只申请文件读取、检索、提问和待办工具，不增加终端、联网或文件写入工具。模型可能收到材料中的文本，请按数据要求选择模型。内置智能体保持原样。
+
+在其他项目中使用时，先切换到项目目录，将安装命令中的相对路径换成插件文件夹或 ZIP 的绝对路径。评估新配置的步骤见 [RSI 实验](../running/rsi.md)。
+
 ## 安装和启用插件
 
 1. 在 iCode 中输入 `/plugins install ./review-kit --scope workdir`，把 `./review-kit` 换成插件目录、ZIP 文件或 Git 仓库地址。要在多个项目中使用，改用 `--scope user`。核对来源和权限后确认。

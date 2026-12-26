@@ -9,6 +9,8 @@
 
 简体中文 | [English](README.md)
 
+**本分支新增中文通用助手。** [安装插件](docs/zh-Hans/guides/extensions/using-plugins.md)后，可提取会议决定、比较方案和安排任务。更换提示词之前，可用 [RSI 离线对比工具](playground/rsi/general-zh/)检查是否有单项退步。
+
 > **开发中。** 接口、文件格式和默认设置在不同版本之间仍会变化。
 
 > **请使用现代终端。** iCode 在现代终端模拟器中效果最佳，例如 Windows 上的 [Windows Terminal](https://github.com/microsoft/terminal)，或 macOS 和 Linux 上的 [Ghostty](https://ghostty.org)。

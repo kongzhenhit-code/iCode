@@ -222,6 +222,10 @@ icode rsi delete rsi-<id>
 
 Evaluation artifacts are written to `eval-<id>/scorecard.json` and `cases.jsonl` under the output directory.
 
+## Compare candidates on held-out cases
+
+In this fork, `playground/rsi/general-zh/` includes six sample cases and a standalone comparison script. Use the same frozen dataset and model for both profiles. Pass the resulting scorecards to `python3 playground/rsi/general-zh/compare.py BASE/scorecard.json NEW/scorecard.json`. A candidate qualifies for review only if it solves at least one more case, loses none and stays within the retry budget. To limit edits in later rounds, add `--snapshot CANDIDATE_DIR --epochs 4` for a four-round run. See the README in that directory for limitations. This check never installs a profile.
+
 ## Demo sample: Rust complex calculator
 
 The iCode source repository includes an end-to-end sample at `playground/rsi/complex-calc/` (requires cloning the repo and having `cargo` on `PATH`; not shipped in the PyPI wheel):

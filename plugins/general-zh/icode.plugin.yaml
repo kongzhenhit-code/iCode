@@ -1,0 +1,7 @@
+plugin_api: 1
+id: kongzhenhit-code/general-zh
+version: 0.1.0
+components:
+  agent/general: {path: GeneralZh.yaml}
+  shortcut/brief: {path: brief.md, alias: zh-brief}
+  shortcut/compare: {path: compare.md, alias: zh-compare}

@@ -9,6 +9,8 @@
 
 English | [简体中文](README.zh.md)
 
+**This fork adds a Chinese general assistant.** [Install the iCode plugin](docs/en/guides/extensions/using-plugins.md) to brief documents and compare options. [Evaluate a candidate](playground/rsi/general-zh/) against a fixed set of tasks before adopting changes.
+
 > **Work in progress.** Interfaces, file formats, and defaults still change between
 > releases.
 

@@ -2,6 +2,20 @@
 
 Plugins add shortcuts, tools and agents to iCode. For example, your team’s code review plugin might offer a shortcut that summarizes review findings.
 
+## Chinese general assistant in this fork
+
+Run these commands from the fork root with iCode 0.42.0. Review the workdir installation prompt before confirming.
+
+```sh
+icode plugin install ./plugins/general-zh --scope workdir
+icode agent list
+icode -a kongzhenhit-code/general-zh:agent/general
+```
+
+Press F4 to choose or configure a model. In the chat, try `/zh-brief notes.md` to separate decisions from proposals, or `/zh-compare a.md b.md` to compare two alternatives. Substitute your own documents. The plugin requests local reading, search, questions and task tracking. It adds no shell, web or file editing tools. The selected model may receive text from the documents.
+
+For a different project, run the same commands there using the absolute path to the plugin or its ZIP. The original built-in agents are unchanged. See [RSI experiments](../running/rsi.md) to evaluate profile changes.
+
 ## Install and enable a plugin
 
 1. In iCode, enter `/plugins install ./review-kit --scope workdir`. Replace `./review-kit` with a plugin directory, ZIP file or Git repository URL. To install it for multiple projects, use `--scope user`. Review the source and permissions before confirming.
