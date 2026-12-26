@@ -15,6 +15,7 @@ import pytest
 from chrys.app.cli import rsi
 from chrys.service.rsi.dataset import load_dataset
 from chrys.service.rsi.evaluator import ScriptBasedEvaluator
+from tests.service.rsi import test_competition
 from tests.service.rsi.test_competition import _PRIVATE, _Drafts, _runs, _stamp
 
 
@@ -290,3 +291,87 @@ def test_pairing_bounds_preserve_ties_multiplicity_and_regressions(
         "strict_gain_for_all_pairings": always_strict,
         "strict_gain_depends_on_order": order_sensitive and not regressed,
     }
+
+
+def test_omit_a_whole_case_across_repeated_rounds(compare_cli, capsys):
+    args = compare_cli(direct_misses=("s",) * 3, wrong=("sq",) * 3)
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["independent"]["strict_gain"] and report["paired"]["strict_gain"]
+    assert report["leave_one_out"] == {
+        "omissions": 4,
+        "independent": {
+            "all_rounds_positive_count": 3,
+            "no_regression_count": 4,
+            "strict_gain_count": 3,
+            "strict_gain_for_all_omissions": False,
+            "strict_gain_lost": True,
+        },
+        "paired": {
+            "all_rounds_positive_count": 4,
+            "no_regression_count": 4,
+            "strict_gain_count": 4,
+            "strict_gain_for_all_omissions": True,
+            "strict_gain_lost": False,
+        },
+    }
+    assert rsi.main(args) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "leave_one_out.independent.strict_gain_lost=true" in lines
+    assert "leave_one_out.paired.strict_gain_count=4" in lines
+
+
+@pytest.mark.parametrize(
+    ("direct", "wrong", "penalize", "mode", "counts"),
+    [
+        (("sq", "sq"), ("r", "r"), "", "independent", (2, 1, 1)),
+        (("", ""), ("rx", "rx"), "", "independent", (0, 0, 0)),
+        (("s", "s"), ("sq", "sq"), "q", "paired", (1, 1, 1)),
+        (("s", "q"), ("s", "q"), "", "paired", (2, 4, 2)),
+    ],
+)
+def test_omission_counts_check_each_round_and_remaining_net_regressions(
+    compare_cli, capsys, direct, wrong, penalize, mode, counts
+):
+    args = compare_cli(direct_misses=direct, wrong=wrong, penalize=penalize)
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    result = report["leave_one_out"][mode]
+    assert (result["all_rounds_positive_count"], result["no_regression_count"], result["strict_gain_count"]) == counts
+    assert not result["strict_gain_for_all_omissions"]
+    assert result["strict_gain_lost"] is report[mode]["strict_gain"]
+
+
+def test_single_case_has_no_omission_verdict(compare_cli, capsys, monkeypatch):
+    monkeypatch.setattr(test_competition, "_PROMPTS", {"s": test_competition._PROMPTS["s"]})
+    args = compare_cli(direct_misses=("s", "s"), wrong=("s", "s"))
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["independent"]["strict_gain"] and report["paired"]["strict_gain"]
+    assert report["leave_one_out"] == {"omissions": 0, "independent": None, "paired": None}
+    assert rsi.main(args) == 0
+    assert "leave_one_out=insufficient_cases" in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize("include_control", [False, True])
+def test_identical_prompt_under_several_ids_is_omitted_together(compare_cli, capsys, monkeypatch, include_control):
+    stock = test_competition._PROMPTS["s"]
+    prompts = {"s": stock, "t": stock}
+    if include_control:
+        prompts["x"] = test_competition._PROMPTS["x"]
+    monkeypatch.setattr(test_competition, "_PROMPTS", prompts)
+    monkeypatch.setitem(test_competition._EXPECTED, "t", test_competition._EXPECTED["s"])
+    args = compare_cli(direct_misses=("st", "st"), wrong=("st", "st"))
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["cases_per_round"] == len(prompts)
+    for name in ("independent", "paired"):
+        assert report[name]["gain_per_round"] == [2, 2]
+        assert report[name]["strict_gain"]
+        result = report["leave_one_out"]
+        if include_control:
+            assert result["omissions"] == 2
+            assert result[name]["strict_gain_count"] == 1
+            assert result[name]["strict_gain_lost"]
+        else:
+            assert result["omissions"] == 0 and result[name] is None

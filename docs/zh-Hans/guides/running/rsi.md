@@ -174,6 +174,10 @@ icode rsi compare --dataset ./dev.json --baseline-runs A1/scorecard.json A2/scor
 
 仅部分配对能让每轮分差都为正时，`round_gain_depends_on_order` 为真。若任一题的累计通过次数减少，所有配对都无法满足严格提升条件。`strict_gain_for_all_pairings` 和 `strict_gain_depends_on_order` 分别表示全部配对或仅部分配对满足完整判据。报告保留输入顺序和原始 `independent.strict_gain`，每份草稿始终与自身的核验结果配对。
 
+`leave_one_out` 每次从所有轮次中去掉同一题，保留原有配对顺序和完整报告的判定。题面文本完全相同的多个 ID 一起去掉。大小写和空白不同的题面分开统计。剩下的每个 ID 仍独立判定是否退步。对 `independent` 和 `paired` 分别统计去掉一题后仍满足条件的方案数。`all_rounds_positive_count` 表示每轮分差都为正的方案数，`no_regression_count` 表示剩余各题累计通过次数均未减少的方案数，`strict_gain_count` 表示同时满足两项的方案数。
+
+`strict_gain_for_all_omissions` 为真表示去掉任意一题仍严格领先。`strict_gain_lost` 为真表示原本严格领先，但去掉某题会使结论失效。例如，四题中有三种去除方案仍然通过，说明有一道题对这次胜出不可或缺，无论它被重复评测了多少轮。不同题面少于两个时，`omissions` 为 0，两组诊断均为 `null`。
+
 对照要求执行配置和数据集摘要一致，运行及会话 ID 无重复，所有记录均完整、未经重试且只使用声明式文本检查。普通评测缺少所需元数据。摘要可以检查一致性，无法证明采样独立。离线报告不选择策略，不能据此断言统计显著性。只要比较有效，即使成绩下降也返回成功。注意保护可能敏感的题号与报告。
 
 分析得分时同时查看 `verification.checked_per_round` 和 `changed_per_round`。核验器可能确认答案正确并原样保留。未识别的题目和未能完成路线提取的原因列在 `unchecked_by_reason` 中。`corrected` 统计同一份原答从失败变为通过的次数，`introduced` 统计反向变化。若没有改动任何答案，独立对照分数更高也不能归功于核验。

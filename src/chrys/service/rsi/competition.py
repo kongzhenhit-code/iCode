@@ -514,6 +514,42 @@ def _difference(before: list[dict[str, bool]], after: list[dict[str, bool]]) -> 
     }
 
 
+def _omission_groups(dataset: RsiDataset) -> dict[str, list[str]]:
+    """Keep exact duplicates together and require at least one prompt to remain."""
+    groups: dict[str, list[str]] = {}
+    for case in dataset.cases:
+        groups.setdefault(case.prompt, []).append(case.case_id)
+    return groups if len(groups) > 1 else {}
+
+
+def _leave_one_out(
+    before: list[dict[str, bool]],
+    after: list[dict[str, bool]],
+    difference: dict[str, Any],
+    groups: dict[str, list[str]],
+) -> dict[str, int | bool] | None:
+    """Omit every occurrence of one exact prompt across all rounds, keeping the original pairing."""
+    if len(groups) < 2:
+        return None
+    rounds = list(zip(difference["gain_per_round"], before, after, strict=True))
+    regressed = set(difference["regressed"])
+    positive_count = stable_count = strict_count = 0
+    for ids in groups.values():
+        # Subtract the omitted rows' contribution. Every remaining ID keeps its own cumulative change.
+        positive = all(gain > sum(b[key] - a[key] for key in ids) for gain, a, b in rounds)
+        stable = not regressed or sum(key in regressed for key in ids) == len(regressed)
+        positive_count += positive
+        stable_count += stable
+        strict_count += positive and stable
+    return {
+        "all_rounds_positive_count": positive_count,
+        "no_regression_count": stable_count,
+        "strict_gain_count": strict_count,
+        "strict_gain_for_all_omissions": strict_count == len(groups),
+        "strict_gain_lost": difference["strict_gain"] and strict_count < len(groups),
+    }
+
+
 def _pairing_sensitivity(direct: list[int], verified: list[int], *, has_regression: bool) -> dict[str, int | bool]:
     """Bound the smallest round gain over one-to-one matchings of independent runs."""
     lower = min(verified) - max(direct)
@@ -598,6 +634,8 @@ def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: l
     coverage, attribution = _verification_summary(runs, baseline, policy)
     direct_totals, verified_totals = _totals(baseline), _totals(verified)
     independent = _difference(baseline, verified)
+    paired = _difference(drafts, verified)
+    groups = _omission_groups(dataset)
     return {
         "dataset_id": dataset.dataset_id,
         "policy": policy,
@@ -614,7 +652,12 @@ def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: l
             verified_totals["passed_per_round"],
             has_regression=bool(independent["regressed"]),
         ),
-        "paired": _difference(drafts, verified),
+        "paired": paired,
+        "leave_one_out": {
+            "omissions": len(groups),
+            "independent": _leave_one_out(baseline, verified, independent, groups),
+            "paired": _leave_one_out(drafts, verified, paired, groups),
+        },
         "verification": coverage,
         "attribution": attribution,
         "extra_calls_per_round": [sum(row.calls for row in run.values()) for run in runs],
