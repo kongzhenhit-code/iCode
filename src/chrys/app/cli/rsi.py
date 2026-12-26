@@ -319,6 +319,15 @@ def _expanded_path(value: str | None) -> Path | None:
     return Path(value).expanduser()
 
 
+def _usage_lines(usage: dict[str, list[dict[str, int | None]]]) -> list[str]:
+    lines = []
+    for group, rounds in usage.items():
+        for key in rounds[0]:
+            values = ("unknown" if item[key] is None else str(item[key]) for item in rounds)
+            lines.append(f"session_usage.{group}.{key}={','.join(values)}")
+    return lines
+
+
 def _get_detail_lines(detail: dict[str, object]) -> list[str]:
     config = detail.get("config")
     config_dict = config if isinstance(config, dict) else {}
@@ -458,6 +467,7 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
         for key, values in report["attribution"].items():
             lines.append(f"attribution.{key}={','.join(map(str, values)) or 'none'}")
         lines.append(f"extra_calls_per_round={','.join(map(str, report['extra_calls_per_round']))}")
+        lines.extend(_usage_lines(report.get("session_usage", {})))
         _emit(report, as_json=args.json, lines=lines)
         return 0
     if args.command == "compete":

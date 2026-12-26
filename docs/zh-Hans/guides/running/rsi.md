@@ -172,6 +172,12 @@ icode rsi compare --dataset ./dev.json --baseline-runs A1/scorecard.json A2/scor
 
 `independent` 比较 B 与独立直答 A，`paired` 比较 B 与核验前的同份原答。纠正原答错误时，独立对照仍可能持平。报告列出通过数、满分轮次 `perfect_rounds`（从 1 开始）、每轮核验额外调用数，以及通过次数净增或净减的题号。只有每轮都多通过至少一题，且没有任何题的通过次数净减时，`strict_gain` 才为真。满分持平也不满足此条件。
 
+任一轮有会话用量时，`compare` 会按轮次列出 `session_usage.baseline` 和 `session_usage.verified`。原答与核验结果共用一次会话。比较令牌小计前，先核对观测次数 `observed_attempts` 和缺失次数 `missing_attempts`。整轮缺失时，令牌数为 `null`（文本显示 `unknown`）。服务商可能只报告 `total_tokens`，因此总量可与 `input_tokens`、`output_tokens` 之和不同。缓存小计仅覆盖 `cache_reported_attempts` 次有记录的尝试，已报告的零与未知值分开列示。无法据此计算完整费用。
+
+`session_usage.input_pairs_per_round` 按同轮同题号配对。`comparable` 统计两侧输入计数均为正数的题数，`different` 统计其中计数不同的题数，即使整轮总量相同也能看出差异。其余记入 `unknown`，包括输入为零但可能缺少分项的情况。仅凭计数无法判断模型收到的内容是否相同。
+
+`compare` 和 `compete` 会用已绑定摘要的单次作答记录核对用量，保留集也要核对。证据不一致时拒绝比较。用量不影响判分或排名。所有轮次均无用量时保留原报告格式。
+
 `pairing_sensitivity` 检查独立轮次的配对顺序是否影响结论。每种一一配对方式都有一个最小轮次分差。`worst_gain_lower_bound` 和 `worst_gain_upper_bound` 分别表示这些分差的最小值和最大值。例如，A 两轮通过 2、3 题，B 两轮通过 3、4 题，原顺序下两轮均多通过 1 题。下界为 0，上界为 1，说明换个顺序可能有一轮打平。
 
 仅部分配对能让每轮分差都为正时，`round_gain_depends_on_order` 为真。若任一题的累计通过次数减少，所有配对都无法满足严格提升条件。`strict_gain_for_all_pairings` 和 `strict_gain_depends_on_order` 分别表示全部配对或仅部分配对满足完整判据。报告保留输入顺序和原始 `independent.strict_gain`，每份草稿始终与自身的核验结果配对。

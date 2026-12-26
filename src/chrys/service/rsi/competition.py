@@ -16,6 +16,7 @@ from typing import Any
 from chrys.service.rsi.dataset import RsiCase, RsiDataset, parse_dataset
 from chrys.service.rsi.errors import RsiBadRequest, RsiDatasetInvalid
 from chrys.service.rsi.route_check import solve_route, validate_route_source
+from chrys.service.rsi.scorecard_usage import RoundUsage, read_usage, usage_report
 from chrys.service.rsi.script_judge import response_findings
 from chrys.service.rsi.verified import OPERATIONS, route_candidate
 
@@ -95,6 +96,8 @@ class _Batch:
     revision: int | None = None
     legacy_markers: dict[str, bool] = field(default_factory=dict)
     legacy_dispatch: dict[str, str] = field(default_factory=dict)
+    baseline_usage: list[RoundUsage] = field(default_factory=list)
+    verified_usage: list[RoundUsage] = field(default_factory=list)
 
     def claim_round(self, card: dict[str, Any], *, bound: bool) -> None:
         digest = _execution(card)
@@ -241,7 +244,7 @@ def _available(verified: str) -> tuple[str, ...]:
 
 
 def _records(
-    dataset: RsiDataset, digest: str, path: Path
+    dataset: RsiDataset, digest: str, path: Path, *, usage: list[RoundUsage]
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]], bool]:
     card = _read(path.read_text(encoding="utf-8"))
     _match(card, dataset_id=dataset.dataset_id, total=dataset.sample_count, errored=0, solved_threshold=1.0)
@@ -254,11 +257,12 @@ def _records(
     if bound:
         _match(card, cases_sha256=hashlib.sha256(raw).hexdigest(), dataset_sha256=digest)
     rows = _index([_read(line.decode("utf-8")) for line in raw.splitlines()], ids)
+    usage.append(read_usage(card, rows, bound=bound))
     return card, rows, summaries, bound
 
 
 def _round(dataset: RsiDataset, digest: str, path: Path, batch: _Batch) -> tuple[bool, dict[str, _Replay]]:
-    card, rows, summaries, bound = _records(dataset, digest, path)
+    card, rows, summaries, bound = _records(dataset, digest, path, usage=batch.verified_usage)
     for record in (card, *rows.values()):
         _require(
             {"baseline_for", "reference_execution_sha256"}.isdisjoint(record), "Mixed verified and baseline evidence"
@@ -490,7 +494,7 @@ def compete(
 
 
 def _baseline(dataset: RsiDataset, digest: str, path: Path, batch: _Batch) -> dict[str, bool]:
-    card, rows, summaries, bound = _records(dataset, digest, path)
+    card, rows, summaries, bound = _records(dataset, digest, path, usage=batch.baseline_usage)
     _require(bound, "Direct comparisons require digest-bound baseline runs")
     _claim(card["run_id"], batch.runs)
     verified_fields = {
@@ -674,6 +678,7 @@ def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: l
         **({"verifier_revision": batch.revision} if batch.revision is not None else {}),
         "rounds": len(runs),
         "cases_per_round": dataset.sample_count,
+        **usage_report(batch.baseline_usage, batch.verified_usage, dataset.sample_count),
         "baseline": direct_totals,
         "draft": _totals(drafts),
         "verified": verified_totals,

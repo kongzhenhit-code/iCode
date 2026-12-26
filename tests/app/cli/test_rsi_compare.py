@@ -13,7 +13,9 @@ from types import SimpleNamespace
 import pytest
 
 from chrys.app.cli import rsi
+from chrys.service.rsi.competition import compete
 from chrys.service.rsi.dataset import load_dataset
+from chrys.service.rsi.errors import RsiBadRequest
 from chrys.service.rsi.evaluator import ScriptBasedEvaluator
 from tests.service.rsi import test_competition
 from tests.service.rsi.test_competition import _PRIVATE, _Drafts, _runs, _stamp
@@ -375,3 +377,185 @@ def test_identical_prompt_under_several_ids_is_omitted_together(compare_cli, cap
             assert result[name]["strict_gain_lost"]
         else:
             assert result["omissions"] == 0 and result[name] is None
+
+
+def _meter(path, inputs=(11, 17, 9, 0), *, cache=0):
+    """Attach one session per observed case, independently of evaluator support for the feature."""
+    card = json.loads(path.read_bytes())
+    rows = [json.loads(line) for line in path.with_name("cases.jsonl").read_bytes().splitlines()]
+    for index, (row, count) in enumerate(zip(rows, inputs, strict=True)):
+        if count is not None:
+            row["session_usage_attempts"] = [
+                {
+                    "input_tokens": count,
+                    "output_tokens": 2 if count else 0,
+                    "total_tokens": count + 5,
+                    "cache_hit_tokens": cache if index == 0 else None,
+                }
+            ]
+    observed = [n for n in inputs if n is not None]
+    card["session_usage"] = {
+        "observed_attempts": len(observed),
+        "missing_attempts": len(inputs) - len(observed),
+        "cache_reported_attempts": int(cache is not None),
+        "input_tokens": sum(observed),
+        "output_tokens": 2 * sum(bool(n) for n in observed),
+        "total_tokens": sum(observed) + 5 * len(observed),
+        "cache_hit_tokens": cache,
+    }
+    _write(path, card, rows)
+    return card, rows
+
+
+@pytest.mark.parametrize("policy", ["all", "operations"])
+def test_session_usage_compares_cases_even_when_round_sums_cancel(compare_cli, capsys, policy):
+    args = compare_cli(policy)
+    assert rsi.main([*args, "--json"]) == 0
+    original = json.loads(capsys.readouterr().out)
+    assert "session_usage" not in original
+    for index in (4, 5, -1):
+        _meter(Path(args[index]))
+    path = Path(args[-2])
+    card, rows = _meter(path, (17, 11, 9, 0), cache=None)
+    _write(path, card, rows[::-1])
+    assert rsi.main([*args, "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    usage = result.pop("session_usage")
+    assert result == original
+    totals = {
+        "observed_attempts": 4,
+        "missing_attempts": 0,
+        "cache_reported_attempts": 1,
+        "input_tokens": 37,
+        "output_tokens": 6,
+        "total_tokens": 57,
+        "cache_hit_tokens": 0,
+    }
+    assert usage == {
+        "baseline": [totals, totals],
+        "verified": [{**totals, "cache_hit_tokens": None, "cache_reported_attempts": 0}, totals],
+        "input_pairs_per_round": [
+            {"comparable": 3, "different": 2, "unknown": 1},
+            {"comparable": 3, "different": 0, "unknown": 1},
+        ],
+    }
+    assert rsi.main(args) == 0
+    text = capsys.readouterr().out
+    assert "session_usage.input_pairs_per_round.different=2,0" in text
+    assert "session_usage.verified.cache_hit_tokens=unknown,0" in text
+
+
+def test_session_usage_partial_rounds_and_legacy_runs_show_missing_counts(compare_cli, capsys):
+    args = compare_cli()
+    _meter(Path(args[4]), (11, None, 0, 14), cache=3)
+    _meter(Path(args[-2]), (11, 9, 7, None), cache=None)
+    _meter(Path(args[-1]))
+    assert rsi.main([*args, "--json"]) == 0
+    usage = json.loads(capsys.readouterr().out)["session_usage"]
+    assert usage["baseline"] == [
+        {
+            "observed_attempts": 3,
+            "missing_attempts": 1,
+            "cache_reported_attempts": 1,
+            "input_tokens": 25,
+            "output_tokens": 4,
+            "total_tokens": 40,
+            "cache_hit_tokens": 3,
+        },
+        {
+            "observed_attempts": 0,
+            "missing_attempts": 4,
+            "cache_reported_attempts": 0,
+            "input_tokens": None,
+            "output_tokens": None,
+            "total_tokens": None,
+            "cache_hit_tokens": None,
+        },
+    ]
+    assert usage["input_pairs_per_round"] == [
+        {"comparable": 1, "different": 0, "unknown": 3},
+        {"comparable": 0, "different": 0, "unknown": 4},
+    ]
+
+
+@pytest.mark.parametrize("index", [4, -1], ids=["baseline", "verified"])
+@pytest.mark.parametrize(
+    ("location", "key", "value"),
+    [
+        ("row", "session_usage_attempts", [None, None]),
+        ("row", "session_usage_attempts", [None]),
+        ("row", "session_usage_attempts", ...),
+        ("row", "session_usage", {}),
+        ("card", "session_usage", ...),
+        ("card", "session_usage", None),
+        ("card", "session_usage_attempts", []),
+        ("case_summary", "session_usage_attempts", []),
+        ("total", "cache_reported_attempts", True),
+        ("total", "observed_attempts", 4.0),
+        ("total", "missing_attempts", 1),
+        ("total", "total_tokens", 58),
+        ("total", "unexpected", 42),
+        ("attempt", "input_tokens", 11.0),
+        ("attempt", "total_tokens", 42),
+        ("attempt", "extra", 0),
+        ("attempt", "cache_hit_tokens", ...),
+        ("attempt", "cache_hit_tokens", None),
+        ("attempt", "cache_hit_tokens", False),
+    ],
+)
+def test_session_usage_invalid_claims_fail_even_after_rehash(compare_cli, capsys, index, location, key, value):
+    args = compare_cli()
+    path = Path(args[index])
+    card, rows = _meter(path)
+    target = {
+        "row": rows[0],
+        "card": card,
+        "case_summary": card["cases"][0],
+        "total": card["session_usage"],
+        "attempt": rows[0]["session_usage_attempts"][0],
+    }[location]
+    if value is ...:
+        del target[key]
+    else:
+        target[key] = value
+    _write(path, card, rows)
+    assert rsi.main([*args, "--json"]) == 1
+    capture = capsys.readouterr()
+    assert not capture.out and capture.err and _PRIVATE not in capture.err
+
+
+@pytest.mark.parametrize("index", [4, -1], ids=["baseline", "verified"])
+def test_session_usage_rejects_matching_negative_counts_and_stale_digest(compare_cli, capsys, index):
+    args = compare_cli()
+    path = Path(args[index])
+    _meter(path, cache=-1)
+    assert rsi.main([*args, "--json"]) == 1
+    _meter(path)
+    details = path.with_name("cases.jsonl")
+    details.write_bytes(b" " + details.read_bytes())
+    assert rsi.main([*args, "--json"]) == 1
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("holdout", [False, True])
+def test_compete_checks_usage_without_changing_selection(tmp_path, holdout):
+    dev, cards = _runs(tmp_path)
+    held, runs = _runs(tmp_path, holdout=True) if holdout else (None, None)
+    path = (runs or cards)[0]
+    original = compete(dev, cards, holdout_dataset=held, holdout_runs=runs)
+    card, rows = _meter(path)
+    assert compete(dev, cards, holdout_dataset=held, holdout_runs=runs) == original
+    card["session_usage"]["input_tokens"] = False
+    _write(path, card, rows)
+    with pytest.raises(RsiBadRequest):
+        compete(dev, cards, holdout_dataset=held, holdout_runs=runs)
+
+
+def test_compete_rejects_unbound_usage_even_on_legacy_batches(tmp_path):
+    dev, cards = _runs(tmp_path)
+    for path in cards:
+        card, _ = _meter(path)
+        del card["dataset_sha256"], card["cases_sha256"]
+        path.write_text(json.dumps(card), encoding="utf-8")
+    with pytest.raises(RsiBadRequest):
+        compete(dev, cards)
