@@ -179,3 +179,55 @@ def test_independent_gain_without_changing_any_answer(compare_cli, capsys):
     assert report["verification"]["checked_per_round"] == [2, 2]
     assert report["verification"]["changed_per_round"] == [0, 0]
     assert report["verification"]["corrected"] == 0
+    assert report["attribution"]["gain_without_net_correction_rounds"] == [1, 2]
+    assert report["attribution"]["unchecked_decisive_rounds"] == []
+
+
+def test_both_comparisons_can_win_on_different_cases(compare_cli, capsys):
+    args = compare_cli(direct_misses=("s", "x"), wrong=("sq", "sq"))
+    assert rsi.main([*args, "--json"]) == 0
+    out = capsys.readouterr().out
+    assert _PRIVATE not in out
+    report = json.loads(out)
+    assert report["independent"]["strict_gain"] and report["paired"]["strict_gain"]
+    assert report["attribution"] == {
+        "draft_gain_per_round": [-1, -1],
+        "checked_gain_per_round": [1, 0],
+        "unchecked_gain_per_round": [0, 1],
+        "corrected_per_round": [2, 2],
+        "introduced_per_round": [0, 0],
+        "unchecked_decisive_rounds": [2],
+        "gain_without_net_correction_rounds": [],
+    }
+    assert rsi.main(args) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "attribution.checked_gain_per_round=1,0" in lines
+    assert "attribution.unchecked_decisive_rounds=2" in lines
+    assert "attribution.gain_without_net_correction_rounds=none" in lines
+
+
+def test_offsetting_corrections_do_not_explain_a_win(compare_cli, capsys):
+    args = compare_cli(direct_misses=("", "x"), wrong=("sqr", "sq"), penalize="q")
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["independent"]["gain_per_round"] == [-1, 1]
+    assert report["paired"]["gain_per_round"] == [0, 0]
+    assert report["attribution"] == {
+        "draft_gain_per_round": [-1, 1],
+        "checked_gain_per_round": [0, 0],
+        "unchecked_gain_per_round": [-1, 1],
+        "corrected_per_round": [1, 1],
+        "introduced_per_round": [1, 1],
+        "unchecked_decisive_rounds": [2],
+        "gain_without_net_correction_rounds": [2],
+    }
+
+
+def test_attribution_uses_actual_checks_in_each_round(compare_cli, capsys):
+    args = compare_cli(direct_misses=("sx", "sx"), wrong=("s", "s"), blank_routes=("s", "r"), policy="all")
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["attribution"]["checked_gain_per_round"] == [0, 1]
+    assert report["attribution"]["unchecked_gain_per_round"] == [1, 0]
+    assert report["attribution"]["corrected_per_round"] == [0, 1]
+    assert report["attribution"]["gain_without_net_correction_rounds"] == [1]

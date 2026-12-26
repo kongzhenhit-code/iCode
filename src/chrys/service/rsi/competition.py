@@ -319,6 +319,32 @@ def _normalize(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
+def _reject_fraction(_: str) -> None:
+    # The table protocols use integers or strings. Never round a literal
+    # through a binary float when deciding whether two inputs are identical.
+    raise ValueError("Expected an integer in the protocol object")
+
+
+def _prompt_keys(dataset: RsiDataset) -> set[tuple[str, str]]:
+    """Keep the text check and also recognize reserialized protocol objects."""
+    keys = set()
+    for case in dataset.cases:
+        keys.add(("text", _normalize(case.prompt)))
+        if not case.prompt.lstrip().startswith("{"):
+            continue
+        try:
+            data = json.loads(
+                case.prompt, object_pairs_hook=_unique, parse_float=_reject_fraction, parse_constant=_reject_fraction
+            )
+            if isinstance(data, dict) and isinstance(data.get("schema"), str):
+                keys.add(("protocol", json.dumps(data, sort_keys=True, ensure_ascii=True)))
+        except ValueError, RsiBadRequest, RecursionError:
+            # Free text, ambiguous objects and unsupported numbers still
+            # participate in the original normalized text check.
+            continue
+    return keys
+
+
 def _dataset_digest(dataset: RsiDataset) -> str:
     raw = json.dumps([case.raw for case in dataset.cases], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -337,10 +363,7 @@ def _load(
         dataset = parse_dataset(_read(dataset_path.read_text(encoding="utf-8")), source_path=dataset_path.resolve())
         if development is not None:
             _require(_normalize(dataset.dataset_id) != _normalize(development.dataset_id), "Repeated dataset ID")
-            prompts = {_normalize(case.prompt) for case in development.cases}
-            _require(
-                prompts.isdisjoint(_normalize(case.prompt) for case in dataset.cases), "Overlapping holdout prompts"
-            )
+            _require(_prompt_keys(development).isdisjoint(_prompt_keys(dataset)), "Overlapping holdout prompts")
         for case in dataset.cases:
             _require(case.workdir is None, "Cannot compare workdir inputs without a content digest")
             allowed = not case.script and case.raw["evaluation"]["expect"].keys() <= _TEXT_CHECKS
@@ -491,24 +514,50 @@ def _difference(before: list[dict[str, bool]], after: list[dict[str, bool]]) -> 
     }
 
 
-def _coverage(runs: list[dict[str, _Replay]], policy: str) -> dict[str, Any]:
-    """Count actual solver decisions separately from changes in the independent sample."""
+def _verification_summary(
+    runs: list[dict[str, _Replay]], baseline: list[dict[str, bool]], policy: str
+) -> tuple[dict[str, Any], dict[str, list[int]]]:
+    """Decompose each independent gain by check status and by same-draft transitions."""
     skipped: Counter[str] = Counter()
-    corrected = introduced = 0
-    for run in runs:
-        for row in run.values():
-            if not row.checked:
-                skipped[f"{row.solver}.{row.reason}"] += 1
+    attribution: dict[str, list[int]] = {
+        "draft_gain_per_round": [],
+        "checked_gain_per_round": [],
+        "unchecked_gain_per_round": [],
+        "corrected_per_round": [],
+        "introduced_per_round": [],
+        "unchecked_decisive_rounds": [],
+        "gain_without_net_correction_rounds": [],
+    }
+    for number, (run, reference) in enumerate(zip(runs, baseline, strict=True), 1):
+        draft_gain = checked_gain = unchecked_gain = corrected = introduced = 0
+        for key, row in run.items():
             before, after = row.passed["direct"], row.passed[policy]
+            draft_gain += before - reference[key]
+            if row.checked:
+                checked_gain += after - reference[key]
+            else:
+                unchecked_gain += after - reference[key]
+                skipped[f"{row.solver}.{row.reason}"] += 1
             corrected += int(not before and after)
             introduced += int(before and not after)
-    return {
+        attribution["draft_gain_per_round"].append(draft_gain)
+        attribution["checked_gain_per_round"].append(checked_gain)
+        attribution["unchecked_gain_per_round"].append(unchecked_gain)
+        attribution["corrected_per_round"].append(corrected)
+        attribution["introduced_per_round"].append(introduced)
+        if checked_gain + unchecked_gain > 0:
+            if checked_gain <= 0:
+                attribution["unchecked_decisive_rounds"].append(number)
+            if corrected <= introduced:
+                attribution["gain_without_net_correction_rounds"].append(number)
+    coverage = {
         "checked_per_round": [sum(row.checked for row in run.values()) for run in runs],
         "changed_per_round": [sum(row.changed for row in run.values()) for run in runs],
         "unchecked_by_reason": dict(sorted(skipped.items())),
-        "corrected": corrected,
-        "introduced": introduced,
+        "corrected": sum(attribution["corrected_per_round"]),
+        "introduced": sum(attribution["introduced_per_round"]),
     }
+    return coverage, attribution
 
 
 def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: list[Path]) -> dict[str, Any]:
@@ -530,6 +579,7 @@ def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: l
 
     drafts = [{key: row.passed["direct"] for key, row in run.items()} for run in runs]
     verified = [{key: row.passed[policy] for key, row in run.items()} for run in runs]
+    coverage, attribution = _verification_summary(runs, baseline, policy)
     return {
         "dataset_id": dataset.dataset_id,
         "policy": policy,
@@ -542,6 +592,7 @@ def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: l
         "verified": _totals(verified),
         "independent": _difference(baseline, verified),
         "paired": _difference(drafts, verified),
-        "verification": _coverage(runs, policy),
+        "verification": coverage,
+        "attribution": attribution,
         "extra_calls_per_round": [sum(row.calls for row in run.values()) for run in runs],
     }

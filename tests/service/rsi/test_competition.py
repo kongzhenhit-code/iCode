@@ -489,3 +489,39 @@ def test_reject_inconsistent_artifacts(tmp_path: Path, part: str, field: str, va
     with pytest.raises(RsiBadRequest) as caught:
         compete(path, cards)
     assert _PRIVATE not in str(caught.value)
+
+
+@pytest.mark.parametrize("style", ["spaces", "keys", "escape"])
+def test_same_protocol_object_is_not_an_independent_holdout(tmp_path, monkeypatch, style):
+    record = {"schema": "stock_v1", "customers": ["A", "B"], "rows": ["1 K:1:10 3 4"]}
+    original = json.dumps(record, separators=(",", ":"))
+    copies = {
+        "spaces": json.dumps(record),
+        "keys": json.dumps(record, sort_keys=True, separators=(",", ":")),
+        "escape": original.replace("K", r"\u004b"),
+    }
+    assert json.loads(copies[style]) == record
+    monkeypatch.setitem(_PROMPTS, "x", original)
+    monkeypatch.setitem(_RESERVE, "x", copies[style])
+    dev, cards = _runs(tmp_path)
+    reserve, runs = _runs(tmp_path, holdout=True)
+    with pytest.raises(RsiBadRequest, match="Overlapping holdout prompts"):
+        compete(dev, cards, holdout_dataset=reserve, holdout_runs=runs)
+
+
+@pytest.mark.parametrize("change", ["order", "value", "literal", "duplicate_key", "prose"])
+def test_structural_check_preserves_distinct_inputs(tmp_path, monkeypatch, change):
+    record = {"schema": "stock_v1", "customers": ["A", "B"], "rows": ["1 K:1:10 3 4", "2 - 4 3"]}
+    original = json.dumps(record)
+    copies = {
+        "order": json.dumps({**record, "rows": list(reversed(record["rows"]))}, sort_keys=True),
+        "value": json.dumps({**record, "customers": ["B", "A"]}, sort_keys=True),
+        "literal": json.dumps(record, sort_keys=True).replace("K:", "k:"),
+        "duplicate_key": original.replace("{", '{"rows":[],'),
+        "prose": original + " describe the table",
+    }
+    monkeypatch.setitem(_PROMPTS, "x", original)
+    monkeypatch.setitem(_RESERVE, "x", copies[change])
+    dev, cards = _runs(tmp_path)
+    reserve, runs = _runs(tmp_path, holdout=True)
+    assert "holdout" in compete(dev, cards, holdout_dataset=reserve, holdout_runs=runs)

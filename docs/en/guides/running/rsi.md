@@ -149,7 +149,7 @@ icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.j
   --holdout-dataset ./holdout.json --holdout-runs ../held-{1,2,3}/eval-*/scorecard.json --json
 ```
 
-Each dataset needs at least two complete runs with both digests and the same verification policy. Use distinct dataset IDs, run IDs and session IDs. The command rejects shared prompts after Unicode normalization, case folding and whitespace cleanup. Check for paraphrases yourself.
+Each dataset needs at least two complete runs with both digests and the same verification policy. Use distinct dataset IDs, run IDs and session IDs. The command rejects shared prompts after Unicode normalization, case folding and whitespace cleanup. For JSON objects with a string `schema` and no fractional or exponential numbers, it also checks the parsed content. Changing indentation, reordering object keys or escaping characters cannot turn a development task into a fresh holdout. Array order is preserved. Ambiguous objects with duplicate keys and unsupported inputs receive only the text check. Check for paraphrases yourself.
 
 If any scorecard or case verification includes `execution_sha256`, every scorecard and verification in both groups must carry the same 64 lowercase hexadecimal digits. The report includes this digest once. Older runs that all omit it still work together. For those runs, check the model, profile, reasoning settings and timeout manually.
 
@@ -173,6 +173,13 @@ icode rsi compare --dataset ./dev.json --baseline-runs A1/scorecard.json A2/scor
 Comparison requires matching execution and dataset digests, distinct run and session IDs, and complete single-attempt records with declarative text checks. Plain evaluations lack the required metadata. Digests check consistency but cannot establish sampling independence. This offline report neither selects a policy nor establishes statistical significance. A valid comparison exits successfully even with regressions. Keep case IDs and reports private as appropriate.
 
 Read `verification.checked_per_round` and `changed_per_round` alongside the scores. A solver can check a correct answer without changing it. Unrecognized prompts and unsuccessful route extractions are listed under `unchecked_by_reason`. `corrected` and `introduced` count transitions between failing and passing answers on the same drafts. When no answer changed, a higher independent score cannot be attributed to verification.
+
+Read `attribution` to check what accounts for a positive independent score difference in each round. The same difference can be computed two ways.
+
+- Add `draft_gain_per_round` (draft passes minus independent baseline passes) to `corrected_per_round` minus `introduced_per_round`. The last two terms give the same-draft gain.
+- Add `checked_gain_per_round` and `unchecked_gain_per_round`. Both compare final passes with baseline passes for the same cases, grouped by whether verification completed **in that round**.
+
+`unchecked_decisive_rounds` lists rounds where the independent gain was positive but the checked cases alone tied or lost. For example, two repairs can bring checked cases up to a tie while one better unchecked draft accounts for the entire independent gain. `gain_without_net_correction_rounds` lists independent wins where corrections did not outnumber new errors. Both lists use one-based round numbers. These diagnostics leave `strict_gain` unchanged and do not establish a causal effect or generalization.
 
 ### 5. Run gated optimization
 
