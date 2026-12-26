@@ -130,8 +130,34 @@ def _table(
     raise ValueError("Missing or oversized instruction block or table")
 
 
+# Recognize whole noun phrases. An arbitrary prefix could contain an extra
+# dispatch rule, a second worker or a restriction on which goods can ship.
+_SECTOR = r"(?:零售|电商|生鲜|食品|餐饮|团餐|医药|物流|物业|市政|设备|网络|技术|售后|维修|客服)"
+_SUPPLY = (
+    rf"(?:{_SECTOR}(?:中心|公司|集团)?)?(?:仓库|冷库|冷藏库|冷冻库|配送仓|周转仓|分拨仓|配送中心)"
+    r"连续(?P<duration>[1-9][0-9]{0,2}|两|[一二三四五六七八九]|[二三四五六七八九]?十[一二三四五六七八九]?)天"
+    r"(?:为|给)(?P<buyer_a>[甲乙丙丁A-Z])[、和与](?P<buyer_b>[甲乙丙丁A-Z])"
+    r"(?:两(?:家|位|个)(?:客户|门店|分店|食堂|餐厅|超市|商户))?(?:供货|备货|发货)"
+)
+_SINGLE_WORKER = (
+    rf"(?P<worker>{_SECTOR}(?:服务|支持|维修|报修|运维|调度|受理)?(?:中心|部门|站|部|服务台)"
+    r"(?:只有|仅有)[一1][名位](?:客服|客服专员|客服人员|接线员|调度员|坐席|工程师|技术员|值班员)),?"
+)
+
+
+def _duration(text: str) -> int:
+    """Read a positive Arabic or Chinese day count matched by the supply grammar."""
+    if text.isascii():
+        return int(text)
+    digits = "零一二三四五六七八九"
+    if "十" not in text:
+        return 2 if text == "两" else digits.index(text)
+    tens, _, units = text.partition("十")
+    return 10 * digits.index(tens or "一") + digits.index(units or "零")
+
+
 _STOCK = (
-    r"(?:仓库|库存)日结|批次库存",
+    rf"(?:仓库|库存)日结|批次库存|{_SUPPLY}",
     r"开仓库存为0|期初为空",
     (
         r"(?:每天(?:严格)?按以下顺序处理:先报废所有到期日早于当天的剩余批次\(到期日当天可用\),再收货,再处理|"
@@ -150,7 +176,7 @@ _STOCK = (
         r"(?:(?:表中)?每行是“|列:)日号收货批次(?P<left>.)需求(?P<right>.)需求"
         r"(?:”,收货按“批号:到期日号:件数”记录,多个批次以空格隔开,-表示无收货|,空格分批号:到期日号:件数,-无收货)"
     ),
-    r"(?:只输出“|输出:)累计报废件数\|(?P<one>.)累计实发件数\|(?P<two>.)累计实发件数\|正库存批次清单”?",
+    r"(?:只输出(?P<single_line>一行)?“|输出:)累计报废件数\|(?P<one>.)累计实发件数\|(?P<two>.)累计实发件数\|正库存批次清单”?",
     r"(?:清单按批号字母|批号)(?P<sort>升|降)序(?:写成批号:件数并用逗号连接|,逗号分隔批号:件数)",
     r"所有数字用十进制整数,不补零,所有分隔符用半角,无空格或解释|半角整数,不补零,无空格或解释",
 )
@@ -178,8 +204,20 @@ def _stock_rows(rows: list[str], days: int) -> dict[int, tuple[list[str], int, i
 
 def solve_stock(prompt: str, draft: str) -> tuple[str, str]:
     """Replay daily receipts, expiration and ordered, all-or-nothing shipments."""
+    return _solve_stock(prompt, draft, legacy=False)
+
+
+def _solve_stock(prompt: str, draft: str, *, legacy: bool) -> tuple[str, str]:
     spec, rows = _table(prompt, draft, "stock_v1", r"[0-9]+\s", _STOCK)
+    if legacy and (spec.get("duration") or spec.get("single_line")):
+        raise ValueError("Unsupported legacy inventory instructions")
     priority = (spec["first"], spec["second"])
+    if spec.get("duration"):
+        if _duration(spec["duration"]) != int(spec["day"]):
+            raise ValueError("Conflicting inventory duration")
+        # Listing the buyers does not set the dispatch, input or report order.
+        if {spec["buyer_a"], spec["buyer_b"]} != set(priority):
+            raise ValueError("Conflicting inventory buyers")
     if spec.get("shared") and set(spec["shared"]) != set(priority):
         raise ValueError("Inconsistent shared customers")
     columns = (spec["left"], spec["right"])
@@ -231,7 +269,7 @@ def solve_stock(prompt: str, draft: str) -> tuple[str, str]:
 
 
 _QUEUE = (
-    r"单客服处理(?:下列|以下)工单(?:,行的顺序与到达顺序无关)?,每行是“代号到达日期到达时刻优先级所需工时分钟”|单客服:代号日期时间优先级分钟数",
+    rf"(?:单客服|{_SINGLE_WORKER})处理(?:下列|以下)工单(?:,行的顺序与到达顺序无关)?,每行是“代号到达日期到达时刻优先级所需工时分钟”|单客服:代号日期时间优先级分钟数",
     r"(?:均在)?(?P<year>[0-9]{4})年同一时区(?:,(?P<m>[0-9]{1,2})月(?P<d>[0-9]{1,2})日为周(?P<weekday>[一二三四五六日]))?",
     (
         r"(?:只在|工作日:)周(?P<first>[一二三四五六日])至周(?P<last>[一二三四五六日])"
@@ -335,7 +373,13 @@ def _schedule(spec: dict[str, str], rows: list[str]) -> dict[str, str]:
 
 def solve_queue(prompt: str, draft: str) -> tuple[str, str]:
     """Recompute a single-server preemptive schedule and diagnose the first mismatch."""
+    return _solve_queue(prompt, draft, legacy=False)
+
+
+def _solve_queue(prompt: str, draft: str, *, legacy: bool) -> tuple[str, str]:
     spec, rows = _table(prompt, draft, "queue_v1", r"[A-Z]\s", _QUEUE)
+    if legacy and spec.get("worker"):
+        raise ValueError("Unsupported legacy queue instructions")
     done = _schedule(spec, rows)
     sequence = "".join(done)
     answer = "|".join([sequence, done[spec["one"]], done[spec["two"]], done[sequence[-1]]])
@@ -345,3 +389,12 @@ def solve_queue(prompt: str, draft: str) -> tuple[str, str]:
     if not re.fullmatch(r"[A-Z]+(?:\|[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}){3}", text):
         return answer, "format"
     return answer, "completion_time" if text.partition("|")[0] == sequence else "dispatch_order"
+
+
+def legacy_operation(name: str, prompt: str, draft: str) -> tuple[str, str]:
+    """Replay an inventory or queue trace recorded before contextual headings."""
+    if name == "stock":
+        return _solve_stock(prompt, draft, legacy=True)
+    if name == "queue":
+        return _solve_queue(prompt, draft, legacy=True)
+    raise ValueError("No legacy operating grammar for this solver")

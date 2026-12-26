@@ -106,6 +106,8 @@ Only recognized tables and rules are supported. A route can cost one more reques
 
 For example, the Chinese rate `等待每分钟 2 元` must match a waiting charge of two yuan per minute. If extraction omits it, the original answer stands. An unrecognized selection limit in a heading or an unsupported literal ledger layout also keeps the draft.
 
+Some Chinese business headings are accepted when the full operating rules and table still match. For example, a supply period must agree with the inventory days and both buyers. The customer list does not specify shipping priority. A dispatch description must identify a single worker. A ledger heading can describe a closing occasion but cannot add a date filter or change the grouping. Unsupported descriptions keep the draft. Offline replay uses the grammar recorded at evaluation time, so an older unsupported case stays unsupported.
+
 For Chinese ledgers, specify the last segment separately if needed. Use `总净额只写数字` for a bare number or `总净额写成“合计:数值”` for a labelled total. Use half-width delimiters in the template. Repeated or ambiguous total formats leave the draft unchanged. The solver accepts both `不回退到旧版` and `不回退到旧版本` for rejecting a superseded record. New ledger decisions carry `ledger_instruction_version` so replay can use the earlier rules for older records.
 
 Local solvers also accept structured JSON. This example receives ten units and ships seven. The answer `0|5|2|K:3` gives the expired quantity, the two shipment totals and closing stock.

@@ -18,6 +18,7 @@ from chrys.service.rsi.operations_check import solve_queue, solve_stock
 from chrys.service.rsi.route_check import ROUTE_SCHEMA, solve_route, validate_route_source
 from chrys.service.rsi.selection_check import solve_selection
 
+BUSINESS_CONTEXT_VERSION = 1
 OPERATIONS = (("stock", solve_stock), ("queue", solve_queue), ("ledger", solve_ledger), ("selection", solve_selection))
 POLICIES = ("all", "operations", "routes")
 Completion = Callable[[str], Awaitable[str]]
@@ -26,7 +27,14 @@ _MAX_CHARS = 16_384
 
 
 @dataclass(slots=True, frozen=True)
-class _LedgerVerification(Verification):
+class _BusinessVerification(Verification):
+    """Persist the grammar decision independently of a solver's error categories."""
+
+    business_context_version: int = BUSINESS_CONTEXT_VERSION
+
+
+@dataclass(slots=True, frozen=True)
+class _LedgerVerification(_BusinessVerification):
     """Keep older unsupported decisions replayable as the accepted language grows."""
 
     ledger_instruction_version: int = LEDGER_INSTRUCTION_VERSION
@@ -92,7 +100,11 @@ class VerifiedRunner:
             solver: str, reason: str, answer: str = "", calls: int = 0, spec: dict[str, object] | None = None
         ) -> tuple[str, Verification]:
             change = bool(answer) and answer != draft and reason != "verified"
-            trace_type = _LedgerVerification if solver == "ledger" else Verification
+            trace_type = {
+                "ledger": _LedgerVerification,
+                "stock": _BusinessVerification,
+                "queue": _BusinessVerification,
+            }.get(solver, Verification)
             trace = trace_type(self.policy, draft, solver, reason, "computed" if change else "direct", calls, spec)
             return (answer if change else draft), trace
 

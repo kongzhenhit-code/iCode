@@ -12,12 +12,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from chrys.service.rsi import ledger_check
+from chrys.service.rsi import ledger_check, operations_check
 from chrys.service.rsi.dataset import RsiCase, RsiDataset, parse_dataset
 from chrys.service.rsi.errors import RsiBadRequest, RsiDatasetInvalid
 from chrys.service.rsi.route_check import solve_route, validate_route_source
 from chrys.service.rsi.script_judge import response_findings
-from chrys.service.rsi.verified import OPERATIONS, route_candidate
+from chrys.service.rsi.verified import BUSINESS_CONTEXT_VERSION, OPERATIONS, route_candidate
 
 # Stable tie order prefers one family over both, then local computation over extraction.
 _OPERATION_NAMES = tuple(name for name, _ in OPERATIONS)
@@ -77,14 +77,22 @@ def _match(data: dict[str, Any], **fields: Any) -> None:
 def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
     """Verify dispatch and the original decision without seeing the expected answer."""
     spec = trace.get("spec")
+    context = "business_context_version" in trace
+    if context:
+        _require(trace["solver"] in ("stock", "queue", "ledger"), "Unexpected business context version")
+        _match(trace, business_context_version=BUSINESS_CONTEXT_VERSION)
     legacy_ledger = "ledger_instruction_version" not in trace
+    _require(not (context and trace["solver"] == "ledger" and legacy_ledger), "Missing ledger instruction version")
     if not legacy_ledger:
         _match(trace, solver="ledger", ledger_instruction_version=ledger_check.LEDGER_INSTRUCTION_VERSION)
     if len(prompt) <= 32_768 and len(draft) <= 16_384 and draft.strip():
         for name, solve in OPERATIONS:
             try:
-                if name == "ledger" and legacy_ledger:
-                    answer, reason = ledger_check.solve_ledger(prompt, draft, legacy=True)
+                # Unmarked artifacts must not gain a correction from a more permissive grammar.
+                if name == "ledger":
+                    answer, reason = ledger_check.solve_ledger(prompt, draft, legacy=legacy_ledger, context=context)
+                elif not context and name in ("stock", "queue"):
+                    answer, reason = operations_check.legacy_operation(name, prompt, draft)
                 else:
                     answer, reason = solve(prompt, draft)
             except ValueError, OverflowError, RecursionError:

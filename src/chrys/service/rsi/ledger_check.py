@@ -113,6 +113,14 @@ _NOTES = (
     rf"核对(?:销售榜|台账|账本)|不回退(?:到旧版本|旧版)?|不跨{_GROUP}冲抵|包括负值和未上榜者|"
     r"只(?:写|输出)一行|标点(?:均)?为半角|数字为不补零的十进制整数|不加空格或解释|半角整数|不补零|无空格"
 )
+# A closing occasion describes when the review happens. Never infer a date
+# filter from a heading: these ledgers have no transaction date column.
+_TITLE = re.compile(
+    r"(?:(?:一家|某家|某)?(?:连锁|社区|线上|本地)?"
+    r"(?:书店|超市|便利店|百货商场|服装店|咖啡店|烘焙店|餐厅|餐饮企业|零售企业|零售商|电商平台))?"
+    r"(?:在?(?:(?:日终|周末|月末|季末|季度末|年末|年终)(?:结账|结算|对账)?|[日周月季年]结)时?)?"
+    rf"(?:核对|复核)({_GROUP})?({_PERSON})?(?:销售榜|销售台账|交易台账|台账|账本)"
+)
 
 
 def _group_template(text: str, k: int) -> tuple[str, str]:
@@ -130,7 +138,7 @@ def _group_template(text: str, k: int) -> tuple[str, str]:
     return "{group}" + left + "{winners}" + right + "{score}", ranks[1] if k > 1 else "+"
 
 
-def _chinese(prompt: str, *, legacy: bool) -> dict[str, object]:
+def _chinese(prompt: str, *, legacy: bool, context: bool) -> dict[str, object]:
     lines = [line.strip() for line in prompt.splitlines() if line.strip()]
     end = len(lines)
     while end and re.fullmatch(rf"{_NAME}(?:\s+{_NAME}){{6}}", lines[end - 1]):
@@ -143,14 +151,16 @@ def _chinese(prompt: str, *, legacy: bool) -> dict[str, object]:
     parsed: dict[str, str] = {}
     seen = []
     columns = []
+    fields: list[str] = []
+    labels: set[str] | None = None
     halfwidth = False
     total_format = None
-    for raw in re.split(r"[。,;\uff0c\uff1b]", header.rstrip("。;\uff1b")):
+    for index, raw in enumerate(re.split(r"[。,;\uff0c\uff1b]", header.rstrip("。;\uff1b"))):
         part = unicodedata.normalize("NFKC", raw)
         column_match = re.fullmatch(r'(?:每行字段为|每行是|列:|表头:)(?:“([^”]+)”|"([^"]+)"|(.+))', part.strip())
         if column_match and not columns:
-            fields = next(s for s in column_match.groups() if s)
-            columns = [_ALIASES.get(c, "") for c in fields.split()]
+            fields = next(s for s in column_match.groups() if s).split()
+            columns = [_ALIASES.get(c, "") for c in fields]
             continue
         clause = "".join(part.split())
         if not legacy and clause in ("不回退到旧版", "不回退旧版本"):
@@ -163,11 +173,23 @@ def _chinese(prompt: str, *, legacy: bool) -> dict[str, object]:
                 total_format = match[1] or match[2]
                 continue
         if re.fullmatch(_NOTES, clause):
+            if labels is not None:
+                if clause.startswith("核对"):
+                    raise ValueError("Repeated ledger heading")
+                if clause.startswith("不跨"):
+                    labels.add(clause.removeprefix("不跨").removesuffix("冲抵"))
             halfwidth |= clause in ("标点为半角", "标点均为半角")
+            continue
+        if index == 0 and context and not legacy and (heading := _TITLE.fullmatch(clause)):
+            labels = {label for label in heading.groups() if label}
             continue
         for key, rule in _RULES.items():
             if key not in seen and (matched := re.fullmatch(rule, clause)):
                 parsed.update(matched.groupdict(default=""))
+                if labels is not None and key in ("net", "top", "score", "rank", "template", "suffix"):
+                    # Only inspect already validated field references, never
+                    # customer names or the free-form labels of signed actions.
+                    labels.update(re.findall(rf"{_GROUP}|{_PERSON}", clause.replace("的组合", "")))
                 if key == "template":
                     # Normalizing prose must not rewrite literal delimiters
                     # or remove spaces requested inside the quoted output.
@@ -179,6 +201,8 @@ def _chinese(prompt: str, *, legacy: bool) -> dict[str, object]:
                 break
         else:
             raise ValueError("Unsupported instruction")
+    if labels is not None and not labels.issubset(fields):
+        raise ValueError("Heading or grouping rules do not match the ledger columns")
     if len(seen) != len(_RULES) or seen.index("latest") > seen.index("filter"):
         raise ValueError("Incomplete or conflicting ledger rules")
     k = _count(parsed["k"])
@@ -208,9 +232,9 @@ def _chinese(prompt: str, *, legacy: bool) -> dict[str, object]:
     }
 
 
-def _read(prompt: str, *, legacy: bool) -> dict[str, object]:
+def _read(prompt: str, *, legacy: bool, context: bool) -> dict[str, object]:
     if not prompt.lstrip().startswith("{"):
-        return _chinese(prompt, legacy=legacy)
+        return _chinese(prompt, legacy=legacy, context=context)
     try:
         obj = json.loads(prompt, object_pairs_hook=_unique)
     except RecursionError as exc:
@@ -262,11 +286,11 @@ def _totals(spec: dict[str, object]) -> dict[str, dict[str, int]]:
     return totals
 
 
-def solve_ledger(prompt: str, draft: str, *, legacy: bool = False) -> tuple[str, str]:
+def solve_ledger(prompt: str, draft: str, *, legacy: bool = False, context: bool = True) -> tuple[str, str]:
     """Validate inputs and rank independently. Refuse unknown rules or underfilled groups."""
     if not isinstance(prompt, str) or not isinstance(draft, str) or len(prompt) > 32768 or len(draft) > 16384:
         raise ValueError("Invalid or oversized input")
-    spec = _read(prompt, legacy=legacy)
+    spec = _read(prompt, legacy=legacy, context=context)
     layout = _layout(spec.get("output", _DEFAULT))
     groups = {name: i for i, name in enumerate(_names(spec["group_order"], 128))}
     customers = {name: i for i, name in enumerate(_names(spec["customer_order"], 512))}
