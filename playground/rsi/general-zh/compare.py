@@ -21,6 +21,7 @@ _INPUT_ERRORS = (OSError, KeyError, TypeError, ValueError, RecursionError)
 @dataclass
 class Scorecard:
     dataset: str
+    run: str
     ids: set[str]
     passed: set[str]
     attempts: int
@@ -42,7 +43,7 @@ def load(path: Path) -> Scorecard:
     if not isinstance(data["cases"], list) or not data["cases"]:
         raise InvalidCard("Expected a nonempty case list")
     check_score(data["solved_threshold"], 1.0)
-    card = Scorecard(data["dataset_id"], set(), set(), 0)
+    card = Scorecard(data["dataset_id"], data["run_id"].strip(), set(), set(), 0)
     seen = set()
     for row in data["cases"]:
         key = row["case_id"]
