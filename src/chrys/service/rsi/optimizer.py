@@ -440,6 +440,7 @@ class OptimizeLoop:
             profile_path=best_snap.profile_path,
             kind=run_kind,
             base=profile_fingerprint(baseline_snap.profile_path),
+            execution_sha256=baseline_eval.execution_sha256,
             policy=verification_policy,
         )
         _write_candidate_score_meta(

@@ -31,6 +31,7 @@ from chrys.service.profiles.models.resolver import (
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
 from chrys.service.rsi import RsiError, RsiServiceContext, build_rsi_service_context, validate_dataset_file
 from chrys.service.rsi.case_runner import CaseRunner
+from chrys.service.rsi.execution import execution_fingerprint
 from chrys.service.rsi.llm_optimizer import LlmOptimizer, complete_with_model_profile
 from chrys.service.rsi.verified import POLICIES, VerifiedRunner
 from chrys.service.rsi.workdir_seed import enclosing_git_work_tree
@@ -470,21 +471,19 @@ async def _eval(ctx: RsiServiceContext, args: argparse.Namespace, prepared: head
         if args.stub:
             _write_stderr("Error: --verified requires a live agent")
             return 2
-        extractor = None
-        if args.verified != "operations":
-            registry = model_registry
-            if registry is None:
-                registry = ModelProfileRegistry()
-                registry.load_all()
-            subject = candidate or _load_agent_profile(args.agent)
-            if subject is None:
-                _write_stderr("Error: no subject profile for verification")
-                return 1
-            extractor = resolve_for_agent(registry, loaded.settings, subject)
-            if not is_model_profile_selectable(extractor):
-                _write_stderr("Error: no selectable model for verification")
-                return 1
-        runner = _verified_runner(runner, extractor, args.verified, args.timeout)
+        registry = model_registry
+        if registry is None:
+            registry = ModelProfileRegistry()
+            registry.load_all()
+        subject = candidate or _load_agent_profile(args.agent)
+        if subject is None:
+            _write_stderr("Error: no subject profile for verification")
+            return 1
+        tester = resolve_for_agent(registry, loaded.settings, subject)
+        if tester is None or not is_model_profile_selectable(tester):
+            _write_stderr("Error: no selectable model for verification")
+            return 1
+        runner = _verified_runner(runner, subject, tester, args.verified, args.timeout)
     out_dir = _expanded_path(args.out)
     if out_dir is not None:
         enclosing = enclosing_git_work_tree(out_dir)
@@ -611,14 +610,13 @@ def _select_model(
 
 
 def _verified_runner(
-    runner: CaseRunner, model: ModelProfile | None, policy: str, timeout: float, *, strict: bool = False
+    runner: CaseRunner, subject: AgentProfile, model: ModelProfile, policy: str, timeout: float, *, strict: bool = False
 ) -> VerifiedRunner:
     async def extract(prompt: str) -> str:
-        if model is None:
-            raise ValueError("No model configured for extraction")
         return await complete_with_model_profile(model, prompt)
 
-    return VerifiedRunner(runner, extract, policy=policy, timeout=timeout, strict=strict)
+    digest = execution_fingerprint(subject, model, policy=policy, timeout=timeout, strict=strict)
+    return VerifiedRunner(runner, extract, policy=policy, timeout=timeout, strict=strict, execution_sha256=digest)
 
 
 def _bind_live_optimizer(
@@ -666,7 +664,9 @@ def _bind_live_optimizer(
 
             def verified_factory(candidate: AgentProfile) -> CaseRunner:
                 extractor = resolve_for_agent(registry, loaded.settings, candidate)
-                return _verified_runner(make_runner(candidate), extractor, args.verified, args.timeout, strict=True)
+                return _verified_runner(
+                    make_runner(candidate), candidate, extractor, args.verified, args.timeout, strict=True
+                )
 
             runner_factory = verified_factory
         else:

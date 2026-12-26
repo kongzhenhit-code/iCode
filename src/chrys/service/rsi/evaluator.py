@@ -24,6 +24,7 @@ from chrys.service.rsi.errors import RsiBadRequest
 from chrys.service.rsi.judge_inputs import JudgeInputs
 from chrys.service.rsi.models import utcnow_iso
 from chrys.service.rsi.script_judge import JudgeResult, judge_case
+from chrys.service.rsi.verified import VerifiedRunner
 from chrys.service.rsi.workdir_seed import materialize_workdir
 
 EventSink = Callable[[EngineEvent], Awaitable[None]]
@@ -84,6 +85,7 @@ class EvalSuiteResult:
     passed_count: int
     total_count: int
     score: float
+    execution_sha256: str | None = None
 
     @property
     def scorecard_path(self) -> Path:
@@ -100,6 +102,7 @@ class EvalSuiteResult:
     def to_scorecard(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
+            **({"execution_sha256": self.execution_sha256} if self.execution_sha256 else {}),
             "dataset_id": self.dataset_id,
             "passed": self.passed_count,
             "errored": self.errored_count,
@@ -249,6 +252,7 @@ class ScriptBasedEvaluator:
             passed_count=passed_count,
             total_count=total,
             score=score,
+            execution_sha256=self.runner.execution_sha256 if isinstance(self.runner, VerifiedRunner) else None,
         )
         _write_artifacts(result, dataset)
         return result
@@ -428,7 +432,12 @@ def _keep_case_folder(scratch: Path, keep_in: Path, case_id: str) -> Path:
 
 def _write_artifacts(result: EvalSuiteResult, dataset: RsiDataset) -> None:
     result.output_dir.mkdir(parents=True, exist_ok=True)
-    lines = [json.dumps(record.to_dict(), ensure_ascii=True) for record in result.records]
+    lines = []
+    for record in result.records:
+        row = record.to_dict()
+        if result.execution_sha256 and "verification" in row:
+            row["verification"]["execution_sha256"] = result.execution_sha256
+        lines.append(json.dumps(row, ensure_ascii=True))
     atomic_write_text(result.cases_path, "\n".join(lines) + ("\n" if lines else ""))
     card = result.to_scorecard()
     if any(r.verification for r in result.records):

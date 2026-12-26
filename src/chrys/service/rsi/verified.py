@@ -57,7 +57,14 @@ class VerifiedRunner:
     """
 
     def __init__(
-        self, runner: CaseRunner, complete: Completion, *, policy: str, timeout: float, strict: bool = False
+        self,
+        runner: CaseRunner,
+        complete: Completion,
+        *,
+        policy: str,
+        timeout: float,
+        strict: bool = False,
+        execution_sha256: str | None = None,
     ) -> None:
         if policy not in POLICIES:
             raise ValueError("Unknown verification policy")
@@ -66,6 +73,7 @@ class VerifiedRunner:
         self.policy = policy
         self.timeout = timeout
         self.strict = strict
+        self.execution_sha256 = execution_sha256
 
     async def run_case(self, case: RsiCase, workdir: Path) -> CaseRunResult:
         start = asyncio.get_running_loop().time()
