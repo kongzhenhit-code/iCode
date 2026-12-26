@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from types import CoroutineType
 from typing import Any
 
 from chrys.foundation.platform.files import atomic_write_text
@@ -75,6 +76,25 @@ class CaseEvalRecord:
 
 
 @dataclass(slots=True, frozen=True)
+class BaselineReference:
+    """Settings a separate verified evaluation would use for the same agent."""
+
+    baseline_for: str
+    reference_execution_sha256: str
+
+
+@dataclass(slots=True, frozen=True)
+class BaselineRunner:
+    """Carry comparison metadata without changing the direct runner's answer."""
+
+    runner: CaseRunner
+    reference: BaselineReference
+
+    def run_case(self, case: RsiCase, workdir: Path) -> CoroutineType[Any, Any, CaseRunResult]:
+        return self.runner.run_case(case, workdir)
+
+
+@dataclass(slots=True, frozen=True)
 class EvalSuiteResult:
     """Aggregate evaluation result for one dataset run."""
 
@@ -86,6 +106,7 @@ class EvalSuiteResult:
     total_count: int
     score: float
     execution_sha256: str | None = None
+    baseline: BaselineReference | None = None
 
     @property
     def scorecard_path(self) -> Path:
@@ -102,6 +123,7 @@ class EvalSuiteResult:
     def to_scorecard(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
+            **(dataclasses.asdict(self.baseline) if self.baseline else {}),
             **({"execution_sha256": self.execution_sha256} if self.execution_sha256 else {}),
             "dataset_id": self.dataset_id,
             "passed": self.passed_count,
@@ -252,6 +274,7 @@ class ScriptBasedEvaluator:
             passed_count=passed_count,
             total_count=total,
             score=score,
+            baseline=self.runner.reference if isinstance(self.runner, BaselineRunner) else None,
             execution_sha256=self.runner.execution_sha256 if isinstance(self.runner, VerifiedRunner) else None,
         )
         _write_artifacts(result, dataset)
@@ -435,12 +458,17 @@ def _write_artifacts(result: EvalSuiteResult, dataset: RsiDataset) -> None:
     lines = []
     for record in result.records:
         row = record.to_dict()
+        if result.baseline:
+            row.update(dataclasses.asdict(result.baseline))
         if result.execution_sha256 and "verification" in row:
             row["verification"]["execution_sha256"] = result.execution_sha256
         lines.append(json.dumps(row, ensure_ascii=True))
     atomic_write_text(result.cases_path, "\n".join(lines) + ("\n" if lines else ""))
     card = result.to_scorecard()
-    if any(r.verification for r in result.records):
+    # A baseline or failed-only verification run can carry evidence
+    # without a final verifier decision. A zero call count is still evidence.
+    evidence = "reference_execution_sha256" in card or "verification_extra_calls" in card
+    if evidence or any(r.verification for r in result.records):
         cases = json.dumps([c.raw for c in dataset.cases], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
         card["dataset_sha256"] = hashlib.sha256(cases.encode("utf-8")).hexdigest()
         card["cases_sha256"] = hashlib.sha256(result.cases_path.read_bytes()).hexdigest()

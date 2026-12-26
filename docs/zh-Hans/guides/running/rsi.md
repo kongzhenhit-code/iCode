@@ -82,6 +82,15 @@ icode rsi eval --task rsi-<id> -a Code -m <model>
 icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m <model>
 ```
 
+要独立测量实时直答基线，请用相同的题集、智能体配置、模型和超时分别评测两次。两条命令都使用 `operations`，也可以都改成 `all`。
+
+```bash
+icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m my-model --baseline-for operations
+icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m my-model --verified operations
+```
+
+`--baseline-for` 保留原答，跳过核验和提取，不能与 `--stub` 或 `--verified` 同用。计分卡和每条用例记录均写入 `baseline_for` 和 `reference_execution_sha256`。请核对后者与核验评测的 `execution_sha256` 是否一致，对比两次的 `dataset_sha256`，并用各自的 `cases.jsonl` 校验各自的 `cases_sha256`。两次运行和会话应相互独立。由于两次分别生成答案，分差包含采样波动。如需在同一份原答上配对比较，请仅将核验评测交给 `compete`。省略该选项时普通直答输出保持不变。
+
 命令会输出 `passed=N/M` 和 `errored=K`。环境或模型调用失败以及超时用例会自动重试一次，以第二次结果为准：
 
 - **`errored`**：模型/服务商错误或工作目录准备失败；计入未通过，解读分数前应先排查。

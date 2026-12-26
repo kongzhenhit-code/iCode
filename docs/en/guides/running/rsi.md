@@ -82,6 +82,15 @@ Pass `--profile` instead of `-a` to evaluate a standalone YAML file—useful for
 icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m <model>
 ```
 
+To measure an independent live direct baseline, run the same dataset, profile, model and timeout twice. Use `operations` in both commands or replace it with `all` in both.
+
+```bash
+icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m my-model --baseline-for operations
+icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m my-model --verified operations
+```
+
+`--baseline-for` preserves direct answers and skips verification and extraction. It cannot be combined with `--stub` or `--verified`. The scorecard and each case row record `baseline_for` and `reference_execution_sha256`. Match the latter to the verified evaluation's `execution_sha256`, compare `dataset_sha256`, and check each `cases_sha256` against its own `cases.jsonl`. Use distinct runs and sessions. These runs sample separate drafts, so the score difference includes sampling variation. For paired comparisons, supply only verified runs to `compete`. Omitting the option leaves ordinary direct output unchanged.
+
 Output reports `passed=N/M` and `errored=K`. Cases that hit an external failure or `--timeout` are automatically retried once in a fresh directory, and the second run counts:
 
 - **`errored`**: Model/provider error or workdir setup failure. Counts as not passed; inspect before interpreting the score.

@@ -31,6 +31,7 @@ from chrys.service.profiles.models.resolver import (
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
 from chrys.service.rsi import RsiError, RsiServiceContext, build_rsi_service_context, validate_dataset_file
 from chrys.service.rsi.case_runner import CaseRunner
+from chrys.service.rsi.evaluator import BaselineReference, BaselineRunner
 from chrys.service.rsi.execution import execution_fingerprint
 from chrys.service.rsi.llm_optimizer import LlmOptimizer, complete_with_model_profile
 from chrys.service.rsi.verified import POLICIES, VerifiedRunner
@@ -149,6 +150,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=300.0,
         metavar="SECONDS",
         help="Per-case headless timeout (default: 300)",
+    )
+    eval_parser.add_argument(
+        "--baseline-for",
+        choices=("operations", "all"),
+        help="Run direct answers and record settings for comparison with a separate verified evaluation",
     )
     eval_parser.add_argument("--json", action="store_true", help="Emit JSON")
 
@@ -423,6 +429,9 @@ async def _eval(ctx: RsiServiceContext, args: argparse.Namespace, prepared: head
     if bool(args.dataset) == bool(args.task):
         _write_stderr("Error: provide exactly one of --dataset or --task")
         return 2
+    if args.baseline_for and (args.stub or args.verified):
+        _write_stderr("Error: --baseline-for requires a live direct run without --stub or --verified")
+        return 2
     if args.profile and (args.agent or args.stub):
         _write_stderr("Error: --profile runs that profile live; pass it without --agent or --stub")
         return 2
@@ -467,7 +476,7 @@ async def _eval(ctx: RsiServiceContext, args: argparse.Namespace, prepared: head
             model_registry=model_registry,
             timeout=args.timeout,
         )
-    if args.verified:
+    if args.verified or args.baseline_for:
         if args.stub:
             _write_stderr("Error: --verified requires a live agent")
             return 2
@@ -483,7 +492,13 @@ async def _eval(ctx: RsiServiceContext, args: argparse.Namespace, prepared: head
         if tester is None or not is_model_profile_selectable(tester):
             _write_stderr("Error: no selectable model for verification")
             return 1
-        runner = _verified_runner(runner, subject, tester, args.verified, args.timeout)
+        if args.baseline_for:
+            digest = execution_fingerprint(
+                subject, tester, policy=args.baseline_for, timeout=args.timeout, strict=False
+            )
+            runner = BaselineRunner(runner, BaselineReference(args.baseline_for, digest))
+        else:
+            runner = _verified_runner(runner, subject, tester, args.verified, args.timeout)
     out_dir = _expanded_path(args.out)
     if out_dir is not None:
         enclosing = enclosing_git_work_tree(out_dir)
