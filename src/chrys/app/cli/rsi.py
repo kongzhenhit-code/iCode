@@ -213,6 +213,17 @@ def build_parser() -> argparse.ArgumentParser:
             help="Check supported live answers before grading (may make one extra model call per route)",
         )
 
+    compare = commands.add_parser(
+        "compare", help="Compare verified answers with independent direct runs and their own drafts", add_help=False
+    )
+    _add_help(compare)
+    compare.add_argument("--dataset", required=True, type=Path)
+    compare.add_argument(
+        "--baseline-runs", required=True, type=Path, nargs="+", help="Ordered direct reference scorecards"
+    )
+    compare.add_argument("--verified-runs", required=True, type=Path, nargs="+", help="Ordered verified scorecards")
+    compare.add_argument("--json", action="store_true", help="Emit JSON")
+
     race = commands.add_parser(
         "compete", help="Rank verification policies on repeated verified evaluations", add_help=False
     )
@@ -415,6 +426,22 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
             ),
         )
         return 0 if result["valid"] else 1
+    if args.command == "compare":
+        from chrys.service.rsi.competition import compare_runs
+
+        report = compare_runs(args.dataset, args.baseline_runs, args.verified_runs)
+        lines = [f"policy={report['policy']}", f"rounds={report['rounds']}"]
+        lines.extend(
+            f"{name}={report[name]['passed']}/{report[name]['total']}" for name in ("baseline", "draft", "verified")
+        )
+        for name in ("independent", "paired"):
+            stats = report[name]
+            lines.append(f"{name}.gain_per_round={','.join(map(str, stats['gain_per_round']))}")
+            lines.append(f"{name}.regressed={len(stats['regressed'])}")
+            lines.append(f"{name}.strict_gain={str(stats['strict_gain']).lower()}")
+        lines.append(f"extra_calls_per_round={','.join(map(str, report['extra_calls_per_round']))}")
+        _emit(report, as_json=args.json, lines=lines)
+        return 0
     if args.command == "compete":
         from chrys.service.rsi.competition import compete
 

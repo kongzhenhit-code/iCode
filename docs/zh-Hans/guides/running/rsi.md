@@ -155,6 +155,19 @@ icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.j
 
 开发集超限的策略不能胜出。锁定策略在保留集超限时，最终结果回退到 `direct`，不再补选。这个参数只用于离线回放时筛选策略，不限制实时 `eval` 请求，也不衡量词元消耗或费用。省略时沿用原有排序和报告格式。
 
+#### 对照独立直答与核验结果
+
+使用支持 `--baseline-for` 的评测器，独立生成至少两轮直答和相同轮数的核验结果。固定数据集、Agent、模型、超时和策略（`operations` 或 `all`），看分数前先确定轮次顺序。例如，A1、A2 使用 `eval --baseline-for operations`，B1、B2 使用 `eval --verified operations`。保留每张评分卡旁的原始答题记录，按轮次传入路径。
+
+```bash
+icode rsi compare --dataset ./dev.json --baseline-runs A1/scorecard.json A2/scorecard.json \
+  --verified-runs B1/scorecard.json B2/scorecard.json --json
+```
+
+`independent` 比较 B 与独立直答 A，`paired` 比较 B 与核验前的同份原答。纠正原答错误时，独立对照仍可能持平。报告列出通过数、满分轮次 `perfect_rounds`（从 1 开始）、每轮核验额外调用数，以及通过次数净增或净减的题号。只有每轮都多通过至少一题，且没有任何题的通过次数净减时，`strict_gain` 才为真。满分持平也不满足此条件。
+
+对照要求执行配置和数据集摘要一致，运行及会话 ID 无重复，所有记录均完整、未经重试且只使用声明式文本检查。普通评测缺少所需元数据。摘要可以检查一致性，无法证明采样独立。离线报告不选择策略，不能据此断言统计显著性。只要比较有效，即使成绩下降也返回成功。注意保护可能敏感的题号与报告。
+
 ### 5. 运行门控优化
 
 ```bash

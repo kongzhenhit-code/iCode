@@ -155,6 +155,19 @@ Optionally add `--max-extra-calls-per-round N` to either `compete` command. Use 
 
 Over-budget policies cannot win on the development set. If the selected policy exceeds the limit on the holdout, the final choice falls back to `direct` without another selection. This option only filters policies during offline replay. It does not restrict live `eval` requests or measure tokens or fees. Omit it for the original ranking and report format.
 
+#### Compare fresh direct runs with verified runs
+
+With an evaluator supporting `--baseline-for`, collect at least two independent direct runs and as many verified runs. Use the same dataset, agent, model, timeout and policy (`operations` or `all`). Set the order before looking at scores. For example, collect A1 and A2 with `eval --baseline-for operations` and B1 and B2 with `eval --verified operations`. Pass each scorecard next to its original case records in round order.
+
+```bash
+icode rsi compare --dataset ./dev.json --baseline-runs A1/scorecard.json A2/scorecard.json \
+  --verified-runs B1/scorecard.json B2/scorecard.json --json
+```
+
+`independent` measures B against A. `paired` measures B against its own unverified drafts. A repair on the same draft can coincide with no gain over fresh direct runs. The report shows passes, one-based `perfect_rounds`, per-round extra verification calls and case IDs with a net increase or decrease in passes. `strict_gain` requires more passes every round and no net case regressions. A tie at full marks still fails this test.
+
+Comparison requires matching execution and dataset digests, distinct run and session IDs, and complete single-attempt records with declarative text checks. Plain evaluations lack the required metadata. Digests check consistency but cannot establish sampling independence. This offline report neither selects a policy nor establishes statistical significance. A valid comparison exits successfully even with regressions. Keep case IDs and reports private as appropriate.
+
 ### 5. Run gated optimization
 
 ```bash

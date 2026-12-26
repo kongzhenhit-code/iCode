@@ -1,0 +1,145 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Separate same-draft repairs from changes versus independent direct runs."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from chrys.app.cli import rsi
+from chrys.service.rsi.dataset import load_dataset
+from chrys.service.rsi.evaluator import ScriptBasedEvaluator
+from tests.service.rsi.test_competition import _PRIVATE, _Drafts, _runs, _stamp
+
+
+@pytest.fixture
+def compare_cli(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(rsi, "_prepare_runtime", lambda: SimpleNamespace(loaded=object()))
+    context = rsi.build_rsi_service_context(tasks_root=tmp_path / "tasks")
+    monkeypatch.setattr(rsi, "build_rsi_service_context", lambda: context)
+
+    def make(policy="operations", wrong=("s", "q")):
+        dataset, verified = _runs(tmp_path, policy=policy)
+        direct = []
+        for n, (card, misses) in enumerate(zip(verified, wrong, strict=True)):
+            _stamp(card, "a" * 64)
+            runner = ScriptBasedEvaluator(_Drafts(50 + n, misses, ""))
+            result = asyncio.run(runner.run_suite(load_dataset(dataset), output_dir=tmp_path / "direct"))
+            # Model the baseline exporter contract on real direct evaluator output.
+            ref = {"baseline_for": policy, "reference_execution_sha256": "a" * 64}
+            evidence = json.loads(result.scorecard_path.read_bytes())
+            evidence.update(ref, dataset_sha256=json.loads(card.read_bytes())["dataset_sha256"])
+            rows = [json.loads(line) | ref for line in result.cases_path.read_bytes().splitlines()]
+            _write(result.scorecard_path, evidence, rows)
+            direct.append(result.scorecard_path)
+        return [
+            "compare",
+            "--dataset",
+            str(dataset),
+            "--baseline-runs",
+            *map(str, direct),
+            "--verified-runs",
+            *map(str, verified),
+        ]
+
+    return make
+
+
+def _write(path, card, rows):
+    details = path.with_name("cases.jsonl")
+    details.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in rows))
+    card["cases_sha256"] = hashlib.sha256(details.read_bytes()).hexdigest()
+    path.write_text(json.dumps(card), encoding="utf-8")
+
+
+def test_independent_tie_can_hide_regression_despite_paired_gain(compare_cli, capsys):
+    args = compare_cli()
+    assert rsi.main([*args, "--json"]) == 0
+    out = capsys.readouterr().out
+    assert _PRIVATE not in out and "response_text" not in out
+    report = json.loads(out)
+    assert "winner" not in report
+    assert report["policy"] == "operations"
+    assert report["baseline"]["passed_all_rounds"] == 2
+    assert report["draft"]["passed_per_round"] == [1, 2]
+    assert report["verified"]["passed_per_round"] == [3, 3]
+    assert report["paired"]["strict_gain"] and report["paired"]["gain_per_round"] == [2, 1]
+    assert report["independent"]["total_gain"] == 0
+    assert not report["independent"]["strict_gain"]
+    assert report["independent"]["improved"] == ["q", "s"]
+    assert report["independent"]["regressed"] == ["r"]
+    assert report["extra_calls_per_round"] == [0, 0]
+    assert rsi.main(args) == 0
+    assert "independent.strict_gain=false" in capsys.readouterr().out
+
+
+def test_ceiling_is_distinct_from_failure_to_fix(compare_cli, capsys):
+    assert rsi.main([*compare_cli("all", ("", "q")), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["baseline"]["perfect_rounds"] == [1]
+    assert result["verified"]["passed"] == result["verified"]["total"] == 8
+    assert result["independent"]["gain_per_round"] == [0, 1]
+    assert not result["independent"]["strict_gain"]
+    assert result["extra_calls_per_round"] == [1, 1]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "run",
+        "session",
+        "digest",
+        "policy",
+        "response",
+        "score",
+        "verification",
+        "reference",
+        "stale_cost",
+        "unbound",
+        "retry",
+        "length",
+        "one",
+    ],
+)
+def test_reject_incomparable_evidence_even_after_rehash(change, compare_cli, capsys):
+    args = compare_cli()
+    path = Path(args[-1] if change in ("reference", "stale_cost") else args[5])
+    card = json.loads(path.read_bytes())
+    rows = [json.loads(line) for line in path.with_name("cases.jsonl").read_bytes().splitlines()]
+    if change == "run":
+        card["run_id"] = json.loads(Path(args[-1]).read_bytes())["run_id"]
+    elif change == "session":
+        rows[0]["session_id"] = "session-1-q"
+    elif change == "digest":
+        rows[0]["reference_execution_sha256"] = "b" * 64
+    elif change == "policy":
+        card["baseline_for"] = "all"
+    elif change == "response":
+        rows[0]["response_text"] = _PRIVATE
+    elif change == "score":
+        card["cases"][0]["passed"] = 1
+    elif change == "verification":
+        rows[0]["verification_attempts"] = []
+    elif change == "reference":
+        rows[0]["baseline_for"] = "operations"
+    elif change == "stale_cost":
+        card["verification_extra_calls"] = 1
+    elif change == "unbound":
+        del card["dataset_sha256"]
+    elif change == "retry":
+        rows[0]["attempts"] = 2
+    elif change == "length":
+        args.pop()
+    else:
+        args.pop()
+        del args[5]
+    _write(path, card, rows)
+    assert rsi.main([*args, "--json"]) == 1
+    captured = capsys.readouterr()
+    assert not captured.out and _PRIVATE not in captured.err and captured.err

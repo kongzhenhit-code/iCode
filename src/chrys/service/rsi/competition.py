@@ -125,6 +125,27 @@ def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
     return draft
 
 
+def _check_verification_costs(card: dict[str, Any], rows: dict[str, dict[str, Any]]) -> None:
+    """Only single-attempt rows can enter a competition. Older runs have neither cost field."""
+    if "verification_extra_calls" not in card and all("verification_attempts" not in row for row in rows.values()):
+        return
+    calls = 0
+    for row in rows.values():
+        attempts = row["verification_attempts"]
+        _require(isinstance(attempts, list) and len(attempts) == 1, "Expected exactly one verification attempt")
+        trace = row["verification"]
+        _require(isinstance(attempts[0], dict), "Missing verification attempt")
+        _match(
+            attempts[0],
+            policy=trace["policy"],
+            solver=trace["solver"],
+            reason=trace["reason"],
+            extra_calls=trace["extra_calls"],
+        )
+        calls += trace["extra_calls"]
+    _match(card, verification_extra_calls=calls)
+
+
 def _replay(case: RsiCase, row: dict[str, Any], summary: dict[str, Any]) -> _Replay:
     trace = row["verification"]
     verified = trace["policy"]
@@ -140,19 +161,23 @@ def _replay(case: RsiCase, row: dict[str, Any], summary: dict[str, Any]) -> _Rep
     replies = {name: final if solver in _POLICIES[name] else draft for name in _available(verified)}
     results = {text: response_findings(case.expect, response_text=text) for text in set(replies.values())}
     passed = {name: not results[text] for name, text in replies.items()}
+    _check_score(row, summary, passed[verified])
+    findings = [{"code": f.code, "message": f.message} for f in results[final]]
+    _match(row, findings=findings)
+    return _Replay(solver, trace["reason"], trace["extra_calls"], passed)
+
+
+def _check_score(row: dict[str, Any], summary: dict[str, Any], ok: bool) -> None:
     for record in (row, summary):
         _match(
             record,
-            passed=passed[verified],
-            score=float(passed[verified]),
+            passed=ok,
+            score=float(ok),
             attempts=1,
             errored=False,
             error=None,
             first_error=None,
         )
-    findings = [{"code": f.code, "message": f.message} for f in results[final]]
-    _match(row, findings=findings)
-    return _Replay(solver, trace["reason"], trace["extra_calls"], passed)
 
 
 def _available(verified: str) -> tuple[str, ...]:
@@ -160,7 +185,9 @@ def _available(verified: str) -> tuple[str, ...]:
     return tuple(_POLICIES) if verified == "all" else ("direct", "operations")
 
 
-def _round(dataset: RsiDataset, digest: str, path: Path, batch: _Batch) -> tuple[bool, dict[str, _Replay]]:
+def _records(
+    dataset: RsiDataset, digest: str, path: Path
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]], bool]:
     card = _read(path.read_text(encoding="utf-8"))
     _match(card, dataset_id=dataset.dataset_id, total=dataset.sample_count, errored=0, solved_threshold=1.0)
     ids = {case.case_id for case in dataset.cases}
@@ -171,8 +198,17 @@ def _round(dataset: RsiDataset, digest: str, path: Path, batch: _Batch) -> tuple
     _require(bound == ("dataset_sha256" in card), "Both competition evidence digests are required together")
     if bound:
         _match(card, cases_sha256=hashlib.sha256(raw).hexdigest(), dataset_sha256=digest)
-    batch.claim_round(card, bound=bound)
     rows = _index([_read(line.decode("utf-8")) for line in raw.splitlines()], ids)
+    return card, rows, summaries, bound
+
+
+def _round(dataset: RsiDataset, digest: str, path: Path, batch: _Batch) -> tuple[bool, dict[str, _Replay]]:
+    card, rows, summaries, bound = _records(dataset, digest, path)
+    for record in (card, *rows.values()):
+        _require(
+            {"baseline_for", "reference_execution_sha256"}.isdisjoint(record), "Mixed verified and baseline evidence"
+        )
+    batch.claim_round(card, bound=bound)
     replayed = {}
     for case in dataset.cases:
         row = rows[case.case_id]
@@ -182,6 +218,7 @@ def _round(dataset: RsiDataset, digest: str, path: Path, batch: _Batch) -> tuple
         replayed[case.case_id] = _replay(case, row, summaries[case.case_id])
     passed = sum(item.passed[batch.verified] for item in replayed.values())
     _match(card, passed=passed, score=passed / dataset.sample_count)
+    _check_verification_costs(card, rows)
     return bound, replayed
 
 
@@ -226,6 +263,11 @@ def _normalize(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
+def _dataset_digest(dataset: RsiDataset) -> str:
+    raw = json.dumps([case.raw for case in dataset.cases], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def _load(
     dataset_path: Path,
     scorecards: list[Path],
@@ -246,10 +288,7 @@ def _load(
         for case in dataset.cases:
             allowed = not case.script and case.raw["evaluation"]["expect"].keys() <= _TEXT_CHECKS
             _require(allowed, "Competition supports only declarative response checks")
-        canonical = json.dumps(
-            [case.raw for case in dataset.cases], sort_keys=True, ensure_ascii=True, separators=(",", ":")
-        )
-        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        digest = _dataset_digest(dataset)
         evidence = [_round(dataset, digest, path, batch) for path in scorecards]
     except OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, RsiDatasetInvalid, re.error:
         raise RsiBadRequest("Invalid competition dataset, scorecard or case record") from None
@@ -335,3 +374,87 @@ def compete(
         "policies": compared,
     }
     return result
+
+
+def _baseline(dataset: RsiDataset, digest: str, path: Path, batch: _Batch) -> dict[str, bool]:
+    card, rows, summaries, bound = _records(dataset, digest, path)
+    _require(bound, "Direct comparisons require digest-bound baseline runs")
+    _claim(card["run_id"], batch.runs)
+    verified_fields = {"verification", "verification_attempts", "verification_extra_calls", "execution_sha256"}
+    for record in (card, *rows.values()):
+        _require(verified_fields.isdisjoint(record), "Mixed baseline and verified evidence")
+        _match(record, baseline_for=batch.verified, reference_execution_sha256=batch.execution)
+
+    results = {}
+    for case in dataset.cases:
+        row = rows[case.case_id]
+        _claim(row["session_id"], batch.sessions)
+        reply = row["response_text"]
+        _require(isinstance(reply, str), "Missing direct response")
+        findings = response_findings(case.expect, response_text=reply)
+        _match(row, prompt=case.prompt, findings=[{"code": f.code, "message": f.message} for f in findings])
+        _check_score(row, summaries[case.case_id], not findings)
+        results[case.case_id] = not findings
+    passed = sum(results.values())
+    _match(card, passed=passed, score=passed / dataset.sample_count)
+    return results
+
+
+def _totals(rounds: list[dict[str, bool]]) -> dict[str, Any]:
+    counts = [sum(run.values()) for run in rounds]
+    cases = rounds[0].keys()
+    return {
+        "passed_per_round": counts,
+        "passed": sum(counts),
+        "total": len(counts) * len(cases),
+        "passed_all_rounds": sum(all(run[key] for run in rounds) for key in cases),
+        "perfect_rounds": [i for i, count in enumerate(counts, 1) if count == len(cases)],
+    }
+
+
+def _difference(before: list[dict[str, bool]], after: list[dict[str, bool]]) -> dict[str, Any]:
+    pairs = list(zip(before, after, strict=True))
+    gains = [sum(b.values()) - sum(a.values()) for a, b in pairs]
+    changes = {key: sum(b[key] - a[key] for a, b in pairs) for key in before[0]}
+    regressed = sorted(key for key, gain in changes.items() if gain < 0)
+    return {
+        "gain_per_round": gains,
+        "total_gain": sum(gains),
+        "improved": sorted(key for key, gain in changes.items() if gain > 0),
+        "regressed": regressed,
+        "strict_gain": min(gains) > 0 and not regressed,
+    }
+
+
+def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: list[Path]) -> dict[str, Any]:
+    """Report independent and same-draft results in caller-specified order without ranking policies."""
+    _require(
+        len(baseline_runs) == len(verified_runs) >= 2,
+        "Expected equally many baseline and verified runs, at least two each",
+    )
+    try:
+        policy = _read(baseline_runs[0].read_text(encoding="utf-8"))["baseline_for"]
+        _available(policy)
+        batch = _Batch(verified=policy)
+        dataset, runs, bound = _load(dataset_path, verified_runs, batch, require_bound=False)
+        _require(bound and batch.execution is not None, "Comparison requires execution-bound verified runs")
+        digest = _dataset_digest(dataset)
+        baseline = [_baseline(dataset, digest, path, batch) for path in baseline_runs]
+    except OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, re.error:
+        raise RsiBadRequest("Invalid comparison dataset, scorecard or case record") from None
+
+    drafts = [{key: row.passed["direct"] for key, row in run.items()} for run in runs]
+    verified = [{key: row.passed[policy] for key, row in run.items()} for run in runs]
+    return {
+        "dataset_id": dataset.dataset_id,
+        "policy": policy,
+        "execution_sha256": batch.execution,
+        "rounds": len(runs),
+        "cases_per_round": dataset.sample_count,
+        "baseline": _totals(baseline),
+        "draft": _totals(drafts),
+        "verified": _totals(verified),
+        "independent": _difference(baseline, verified),
+        "paired": _difference(drafts, verified),
+        "extra_calls_per_round": [sum(row.calls for row in run.values()) for run in runs],
+    }
