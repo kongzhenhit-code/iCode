@@ -231,3 +231,62 @@ def test_attribution_uses_actual_checks_in_each_round(compare_cli, capsys):
     assert report["attribution"]["unchecked_gain_per_round"] == [1, 0]
     assert report["attribution"]["corrected_per_round"] == [0, 1]
     assert report["attribution"]["gain_without_net_correction_rounds"] == [1]
+
+
+def test_pairing_sensitivity_preserves_observed_order_and_same_drafts(compare_cli, capsys):
+    args = compare_cli(direct_misses=("sr", "q"), wrong=("sr", "sq"))
+    paths = [Path(value) for value in args if value.endswith("scorecard.json")]
+    files = [Path(args[2]), *paths, *(card.with_name("cases.jsonl") for card in paths)]
+    original = {path: path.read_bytes() for path in files}
+    assert rsi.main([*args, "--json"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["independent"]["gain_per_round"] == [1, 1]
+    assert first["independent"]["strict_gain"]
+    assert first["pairing_sensitivity"] == {
+        "worst_gain_lower_bound": 0,
+        "worst_gain_upper_bound": 1,
+        "round_gain_depends_on_order": True,
+        "strict_gain_for_all_pairings": False,
+        "strict_gain_depends_on_order": True,
+    }
+    args[4], args[5] = args[5], args[4]
+    assert rsi.main([*args, "--json"]) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert second["baseline"]["passed_per_round"] == [3, 2]
+    assert second["independent"]["gain_per_round"] == [0, 2]
+    assert not second["independent"]["strict_gain"]
+    assert second["pairing_sensitivity"] == first["pairing_sensitivity"]
+    assert second["paired"] == first["paired"]
+    assert second["paired"]["gain_per_round"] == [1, 2]
+    assert rsi.main(args) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "independent.strict_gain=false" in lines
+    for key, value in second["pairing_sensitivity"].items():
+        assert f"pairing_sensitivity.{key}={str(value).lower()}" in lines
+    assert original == {path: path.read_bytes() for path in files}
+
+
+@pytest.mark.parametrize(
+    ("direct", "wrong", "bounds", "order_sensitive", "always_strict", "regressed"),
+    [
+        (("sq", "s"), ("sr", "s"), (0, 1), True, False, ["r"]),
+        (("sq", "sq"), ("sr", "s"), (1, 1), False, False, ["r"]),
+        (("sqrx", "sqr"), ("sr", "s"), (2, 3), False, True, []),
+        (("srx", "q"), ("srx", "s"), (-1, 1), True, False, []),
+        (("sqr", "r", "r"), ("sr", "sr", "sq"), (0, 0), False, False, []),
+    ],
+)
+def test_pairing_bounds_preserve_ties_multiplicity_and_regressions(
+    compare_cli, capsys, direct, wrong, bounds, order_sensitive, always_strict, regressed
+):
+    args = compare_cli(direct_misses=direct, wrong=wrong)
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["independent"]["regressed"] == regressed
+    assert report["pairing_sensitivity"] == {
+        "worst_gain_lower_bound": bounds[0],
+        "worst_gain_upper_bound": bounds[1],
+        "round_gain_depends_on_order": order_sensitive,
+        "strict_gain_for_all_pairings": always_strict,
+        "strict_gain_depends_on_order": order_sensitive and not regressed,
+    }

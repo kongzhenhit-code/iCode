@@ -514,6 +514,22 @@ def _difference(before: list[dict[str, bool]], after: list[dict[str, bool]]) -> 
     }
 
 
+def _pairing_sensitivity(direct: list[int], verified: list[int], *, has_regression: bool) -> dict[str, int | bool]:
+    """Bound the smallest round gain over one-to-one matchings of independent runs."""
+    lower = min(verified) - max(direct)
+    # Matching in sorted order maximizes the minimum difference. Swapping a crossed pair
+    # gives the larger baseline the larger verified score without worsening the smaller gain.
+    upper = min(b - a for a, b in zip(sorted(direct), sorted(verified), strict=True))
+    depends = lower <= 0 < upper
+    return {
+        "worst_gain_lower_bound": lower,
+        "worst_gain_upper_bound": upper,
+        "round_gain_depends_on_order": depends,
+        "strict_gain_for_all_pairings": lower > 0 and not has_regression,
+        "strict_gain_depends_on_order": depends and not has_regression,
+    }
+
+
 def _verification_summary(
     runs: list[dict[str, _Replay]], baseline: list[dict[str, bool]], policy: str
 ) -> tuple[dict[str, Any], dict[str, list[int]]]:
@@ -580,6 +596,8 @@ def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: l
     drafts = [{key: row.passed["direct"] for key, row in run.items()} for run in runs]
     verified = [{key: row.passed[policy] for key, row in run.items()} for run in runs]
     coverage, attribution = _verification_summary(runs, baseline, policy)
+    direct_totals, verified_totals = _totals(baseline), _totals(verified)
+    independent = _difference(baseline, verified)
     return {
         "dataset_id": dataset.dataset_id,
         "policy": policy,
@@ -587,10 +605,15 @@ def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: l
         **({"verifier_revision": batch.revision} if batch.revision is not None else {}),
         "rounds": len(runs),
         "cases_per_round": dataset.sample_count,
-        "baseline": _totals(baseline),
+        "baseline": direct_totals,
         "draft": _totals(drafts),
-        "verified": _totals(verified),
-        "independent": _difference(baseline, verified),
+        "verified": verified_totals,
+        "independent": independent,
+        "pairing_sensitivity": _pairing_sensitivity(
+            direct_totals["passed_per_round"],
+            verified_totals["passed_per_round"],
+            has_regression=bool(independent["regressed"]),
+        ),
         "paired": _difference(drafts, verified),
         "verification": coverage,
         "attribution": attribution,

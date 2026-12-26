@@ -445,6 +445,8 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
         lines.append(f"verification.changed={sum(coverage['changed_per_round'])}")
         lines.append(f"verification.corrected={coverage['corrected']}")
         lines.append(f"verification.introduced={coverage['introduced']}")
+        for key, value in report["pairing_sensitivity"].items():
+            lines.append(f"pairing_sensitivity.{key}={str(value).lower()}")
         for key, values in report["attribution"].items():
             lines.append(f"attribution.{key}={','.join(map(str, values)) or 'none'}")
         lines.append(f"extra_calls_per_round={','.join(map(str, report['extra_calls_per_round']))}")

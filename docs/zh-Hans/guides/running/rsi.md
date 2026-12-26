@@ -170,6 +170,10 @@ icode rsi compare --dataset ./dev.json --baseline-runs A1/scorecard.json A2/scor
 
 `independent` 比较 B 与独立直答 A，`paired` 比较 B 与核验前的同份原答。纠正原答错误时，独立对照仍可能持平。报告列出通过数、满分轮次 `perfect_rounds`（从 1 开始）、每轮核验额外调用数，以及通过次数净增或净减的题号。只有每轮都多通过至少一题，且没有任何题的通过次数净减时，`strict_gain` 才为真。满分持平也不满足此条件。
 
+`pairing_sensitivity` 检查独立轮次的配对顺序是否影响结论。每种一一配对方式都有一个最小轮次分差。`worst_gain_lower_bound` 和 `worst_gain_upper_bound` 分别表示这些分差的最小值和最大值。例如，A 两轮通过 2、3 题，B 两轮通过 3、4 题，原顺序下两轮均多通过 1 题。下界为 0，上界为 1，说明换个顺序可能有一轮打平。
+
+仅部分配对能让每轮分差都为正时，`round_gain_depends_on_order` 为真。若任一题的累计通过次数减少，所有配对都无法满足严格提升条件。`strict_gain_for_all_pairings` 和 `strict_gain_depends_on_order` 分别表示全部配对或仅部分配对满足完整判据。报告保留输入顺序和原始 `independent.strict_gain`，每份草稿始终与自身的核验结果配对。
+
 对照要求执行配置和数据集摘要一致，运行及会话 ID 无重复，所有记录均完整、未经重试且只使用声明式文本检查。普通评测缺少所需元数据。摘要可以检查一致性，无法证明采样独立。离线报告不选择策略，不能据此断言统计显著性。只要比较有效，即使成绩下降也返回成功。注意保护可能敏感的题号与报告。
 
 分析得分时同时查看 `verification.checked_per_round` 和 `changed_per_round`。核验器可能确认答案正确并原样保留。未识别的题目和未能完成路线提取的原因列在 `unchecked_by_reason` 中。`corrected` 统计同一份原答从失败变为通过的次数，`introduced` 统计反向变化。若没有改动任何答案，独立对照分数更高也不能归功于核验。
