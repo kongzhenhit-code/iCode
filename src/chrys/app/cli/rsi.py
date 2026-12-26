@@ -218,10 +218,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_help(race)
     race.add_argument("--dataset", required=True, type=Path)
-    race.add_argument("--runs", required=True, type=Path, nargs="+", help="Full scorecards from --verified all")
+    race.add_argument("--runs", required=True, type=Path, nargs="+", help="Full scorecards from verified evaluations")
+    race.add_argument(
+        "--verified",
+        choices=("all", "operations"),
+        default="all",
+        help="Policy used to collect every run. Operations evidence compares only direct and operations.",
+    )
     race.add_argument("--holdout-dataset", type=Path, help="Independent dataset for confirming the selected policy")
     race.add_argument(
-        "--holdout-runs", type=Path, nargs="+", help="At least two complete --verified all holdout scorecards"
+        "--holdout-runs", type=Path, nargs="+", help="At least two complete holdout scorecards with the same policy"
     )
     race.add_argument(
         "--max-extra-calls-per-round",
@@ -421,6 +427,7 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
             holdout_dataset=args.holdout_dataset,
             holdout_runs=args.holdout_runs,
             max_extra_calls_per_round=args.max_extra_calls_per_round,
+            verified=args.verified,
         )
         lines = [f"winner={decision['winner']}"]
         if "holdout" in decision:

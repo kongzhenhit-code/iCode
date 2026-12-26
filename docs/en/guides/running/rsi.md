@@ -124,18 +124,28 @@ done
 icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.json --json
 ```
 
-`compete` needs at least two complete `--verified all` runs. Keep each scorecard beside its original `cases.jsonl`, which contains prompts, model drafts, solver decisions and possibly route inputs. Keep private records local. Only declarative text checks are supported. Scripts, file checks, repeated sessions and retries are rejected.
+By default, `compete` needs at least two complete `--verified all` runs. Keep each scorecard beside its original `cases.jsonl`, which contains prompts, model drafts, solver decisions and possibly route inputs. Keep private records local. Only declarative text checks are supported. Scripts, file checks, repeated sessions and retries are rejected.
 
 The command scores four fixed policies on shared drafts and chooses one for the full dataset. A winner must beat direct answers in every round without reducing any case's pass count. Rank by worst round gain, total gain, fewer extra calls, then simpler coverage. If no policy qualifies, the result is `direct`. Inspect `diagnostics` for corrections, introduced errors and remaining failures by reason. Legacy results have `evidence_bound=false` and cannot be mixed with digest-bound runs. Keep different models and profiles separate. Run the recommended policy again on independent held-out examples before adoption. No profile is installed automatically.
 
-To confirm the choice, run the same evaluation loop on fresh questions in `./holdout.json` with `--out "../held-$round"`. Keep the model and profile fixed. Supply both holdout flags together.
+To avoid extra model calls for route extraction, use `--verified operations` on **every** `eval` run, including any holdout, and pass it to `compete` too. The model still generates drafts. The verifier runs locally and leaves route drafts untouched. Replay compares only `direct` and `operations` under the same eligibility rules. Mixing policies is rejected.
+
+```bash
+for round in 1 2 3; do
+  icode rsi eval --dataset ./dev.json --profile ./agent.yaml -m my-model \
+    --verified operations --out "../local-$round" --json
+done
+icode rsi compete --verified operations --dataset ./dev.json --runs ../local-{1,2,3}/eval-*/scorecard.json --json
+```
+
+To confirm an `all` run, repeat the first evaluation loop on fresh questions in `./holdout.json` with `--out "../held-$round"`. Keep the model and profile fixed. Supply both holdout flags together.
 
 ```bash
 icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.json \
   --holdout-dataset ./holdout.json --holdout-runs ../held-{1,2,3}/eval-*/scorecard.json --json
 ```
 
-Each dataset needs at least two complete `--verified all` runs with both digests. Use distinct dataset IDs, run IDs and session IDs. The command rejects shared prompts after Unicode normalization, case folding and whitespace cleanup. Check for paraphrases yourself.
+Each dataset needs at least two complete runs with both digests and the same verification policy. Use distinct dataset IDs, run IDs and session IDs. The command rejects shared prompts after Unicode normalization, case folding and whitespace cleanup. Check for paraphrases yourself.
 
 If any scorecard or case verification includes `execution_sha256`, every scorecard and verification in both groups must carry the same 64 lowercase hexadecimal digits. The report includes this digest once. Older runs that all omit it still work together. For those runs, check the model, profile, reasoning settings and timeout manually.
 

@@ -50,8 +50,11 @@ def _runs(
     invalid_route: bool = False,
     holdout: bool = False,
     blank_routes: tuple[str, ...] = (),
+    policy: str = "all",
 ) -> tuple[Path, list[Path]]:
     async def complete(_prompt: str) -> str:
+        if policy == "operations":
+            pytest.fail("Local operations must not invoke route extraction")
         return "{}" if invalid_route else json.dumps(_spec(deadline="06:30") if holdout else _spec())
 
     if holdout:
@@ -73,7 +76,7 @@ def _runs(
     cards = []
     blanks = iter(blank_routes)
     for n, misses in enumerate(wrong, start=10 if holdout else 0):
-        runner = VerifiedRunner(_Drafts(n, misses, next(blanks, "")), complete, policy="all", timeout=60)
+        runner = VerifiedRunner(_Drafts(n, misses, next(blanks, "")), complete, policy=policy, timeout=60)
         result = asyncio.run(ScriptBasedEvaluator(runner).run_suite(dataset, output_dir=tmp_path / "runs"))
         cards.append(result.scorecard_path)
     return path, cards
@@ -168,6 +171,61 @@ def test_paired_results_and_costs(tmp_path: Path) -> None:
     assert result["diagnostics"]["stock.format"]["corrected"] == 2
     assert _PRIVATE not in json.dumps(result)
     assert compete(path, cards[::-1])["winner"] == "all"
+    assert compete(path, cards, verified="all") == result
+
+
+def test_operations_only_keeps_route_drafts_and_excludes_unobserved_policies(tmp_path: Path) -> None:
+    dev = _runs(tmp_path, policy="operations")
+    held, runs = _runs(tmp_path, policy="operations", holdout=True)
+    result = compete(*dev, verified="operations", holdout_dataset=held, holdout_runs=runs, max_extra_calls_per_round=0)
+    assert result["verified"] == result["development_winner"] == result["winner"] == "operations"
+    assert result["holdout"]["status"] == "confirmed"
+    for group in (result, result["holdout"]):
+        policies = group["policies"]
+        assert set(policies) == {"direct", "operations"}
+        assert policies["direct"]["passed_per_round"] == [1, 2]
+        assert policies["operations"]["passed_per_round"] == [3, 3]
+        assert policies["operations"]["extra_calls_per_round"] == [0, 0]
+    assert result["diagnostics"]["none.unsupported"]["remaining"] == 2
+    with pytest.raises(RsiBadRequest, match="policy"):
+        compete(*dev, max_extra_calls_per_round=0)
+
+
+@pytest.mark.parametrize(
+    ("wrong", "penalize", "block"),
+    [
+        (("s", "r"), "", "no_strict_gain_each_round"),
+        (("sq", "sq"), "q", "case_regression"),
+    ],
+)
+def test_operations_only_holdout_still_checks_rounds_and_cases(tmp_path: Path, wrong, penalize, block) -> None:
+    dev = _runs(tmp_path, policy="operations")
+    held, runs = _runs(tmp_path, wrong, policy="operations", holdout=True, penalize=penalize)
+    result = compete(*dev, verified="operations", holdout_dataset=held, holdout_runs=runs)
+    assert result["development_winner"] == "operations" and result["winner"] == "direct"
+    assert block in result["holdout"]["blocked_by"]
+
+
+def test_operations_only_rejects_all_and_relabelled_route_evidence(tmp_path: Path) -> None:
+    dev = _runs(tmp_path, policy="operations")
+    held, runs = _runs(tmp_path, holdout=True)
+    with pytest.raises(RsiBadRequest, match="policy"):
+        compete(*dev, verified="operations", holdout_dataset=held, holdout_runs=runs)
+    with pytest.raises(RsiBadRequest):
+        compete(*dev, verified="routes")
+    for path in runs:
+        card = json.loads(path.read_text(encoding="utf-8"))
+        details = path.with_name("cases.jsonl")
+        rows = [json.loads(line) for line in details.read_text(encoding="utf-8").splitlines()]
+        for row in rows:
+            row["verification"]["policy"] = "operations"
+            for attempt in row.get("verification_attempts", []):
+                attempt["policy"] = "operations"
+        details.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        card["cases_sha256"] = hashlib.sha256(details.read_bytes()).hexdigest()
+        path.write_text(json.dumps(card), encoding="utf-8")
+    with pytest.raises(RsiBadRequest):
+        compete(held, runs, verified="operations")
 
 
 def test_zero_budget_selects_the_best_free_policy_or_direct(tmp_path: Path) -> None:

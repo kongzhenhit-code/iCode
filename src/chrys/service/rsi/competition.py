@@ -73,6 +73,7 @@ def _execution(record: dict[str, Any]) -> str | None:
 class _Batch:
     """All rounds, including an optional holdout, share one execution context."""
 
+    verified: str
     runs: set[str] = field(default_factory=set)
     sessions: set[str] = field(default_factory=set)
     execution: str | None = None
@@ -110,7 +111,7 @@ def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
             _match(trace, solver=name, reason=reason, extra_calls=0)
             _require(spec is None, "Unexpected route specification")
             return answer if reason != "verified" else draft
-        if len(prompt) <= 16_384 and route_candidate(prompt):
+        if trace["policy"] == "all" and len(prompt) <= 16_384 and route_candidate(prompt):
             _match(trace, solver="route", extra_calls=1)
             if spec is None:
                 _require(trace["reason"] in ("ungrounded", "invalid_spec"), "Incomplete route extraction")
@@ -126,24 +127,24 @@ def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
 
 def _replay(case: RsiCase, row: dict[str, Any], summary: dict[str, Any]) -> _Replay:
     trace = row["verification"]
-    _match(trace, policy="all")
+    verified = trace["policy"]
     draft = trace["draft"]
     _require(isinstance(draft, str), "Missing original draft")
     final = _recompute(case.prompt, draft, trace)
     _match(trace, winner="computed" if final != draft else "direct")
     _match(row, prompt=case.prompt, response_text=final)
 
-    # Fix the four replies before applying any check. A correction that makes a
-    # previously passing draft fail is charged to every policy enabling it.
+    # Fix replies before applying any check. Local-only runs have no evidence
+    # for extraction, even when every route draft happened to pass.
     solver = trace["solver"]
-    replies = {name: final if solver in enabled else draft for name, enabled in _POLICIES.items()}
+    replies = {name: final if solver in _POLICIES[name] else draft for name in _available(verified)}
     results = {text: response_findings(case.expect, response_text=text) for text in set(replies.values())}
     passed = {name: not results[text] for name, text in replies.items()}
     for record in (row, summary):
         _match(
             record,
-            passed=passed["all"],
-            score=float(passed["all"]),
+            passed=passed[verified],
+            score=float(passed[verified]),
             attempts=1,
             errored=False,
             error=None,
@@ -152,6 +153,11 @@ def _replay(case: RsiCase, row: dict[str, Any], summary: dict[str, Any]) -> _Rep
     findings = [{"code": f.code, "message": f.message} for f in results[final]]
     _match(row, findings=findings)
     return _Replay(solver, trace["reason"], trace["extra_calls"], passed)
+
+
+def _available(verified: str) -> tuple[str, ...]:
+    _require(verified in ("all", "operations"), "Expected all or operations as the verification policy")
+    return tuple(_POLICIES) if verified == "all" else ("direct", "operations")
 
 
 def _round(dataset: RsiDataset, digest: str, path: Path, batch: _Batch) -> tuple[bool, dict[str, _Replay]]:
@@ -171,9 +177,10 @@ def _round(dataset: RsiDataset, digest: str, path: Path, batch: _Batch) -> tuple
     for case in dataset.cases:
         row = rows[case.case_id]
         _claim(row["session_id"], batch.sessions)
+        _match(row["verification"], policy=batch.verified)
         _require(_execution(row["verification"]) == batch.execution, "Inconsistent execution_sha256 in verification")
         replayed[case.case_id] = _replay(case, row, summaries[case.case_id])
-    passed = sum(item.passed["all"] for item in replayed.values())
+    passed = sum(item.passed[batch.verified] for item in replayed.values())
     _match(card, passed=passed, score=passed / dataset.sample_count)
     return bound, replayed
 
@@ -260,15 +267,17 @@ def compete(
     holdout_dataset: Path | None = None,
     holdout_runs: list[Path] | None = None,
     max_extra_calls_per_round: int | None = None,
+    verified: str = "all",
 ) -> dict[str, Any]:
     """Select on development drafts, then optionally confirm that one policy on fresh drafts."""
     _require((holdout_dataset is None) == (holdout_runs is None), "Pass --holdout-dataset and --holdout-runs together")
     budget = max_extra_calls_per_round
     _require(budget is None or (type(budget) is int and budget >= 0), "Call budget must be a non-negative integer")
-    batch = _Batch()
+    available = _available(verified)
+    batch = _Batch(verified=verified)
     confirm = holdout_dataset is not None
     dataset, rounds, bound = _load(dataset_path, scorecards, batch, require_bound=confirm)
-    policies = {name: _measure(name, rounds, consistency=confirm, budget=budget) for name in _POLICIES}
+    policies = {name: _measure(name, rounds, consistency=confirm, budget=budget) for name in available}
     eligible = [name for name in policies if not policies[name]["blocked_by"]]
 
     def rank(name: str) -> tuple[int, int, int]:
@@ -278,7 +287,7 @@ def compete(
     diagnostics: dict[str, Counter[str]] = {}
     for run in rounds:
         for item in run.values():
-            before, after = item.passed["direct"], item.passed["all"]
+            before, after = item.passed["direct"], item.passed[verified]
             group = diagnostics.setdefault(f"{item.solver}.{item.reason}", Counter())
             group.update(
                 draft_failures=int(not before),
@@ -298,6 +307,8 @@ def compete(
     }
     if batch.execution is not None:
         result["execution_sha256"] = batch.execution
+    if verified != "all":
+        result["verified"] = verified
     if budget is not None:
         result["max_extra_calls_per_round"] = budget
     if holdout_dataset is None or holdout_runs is None:

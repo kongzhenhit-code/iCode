@@ -124,18 +124,28 @@ done
 icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.json --json
 ```
 
-`compete` 需要至少两轮完整的 `--verified all` 运行，以及每份计分卡旁的 `cases.jsonl`。只接受声明式文本检查，拒绝脚本、文件检查、重复会话和重试。保留 `cases.jsonl` 时注意其中含题面、模型原答、核验结果和可能的路线参数。避免发布私有数据。
+默认情况下，`compete` 需要至少两轮完整的 `--verified all` 运行，以及每份计分卡旁的 `cases.jsonl`。只接受声明式文本检查，拒绝脚本、文件检查、重复会话和重试。保留 `cases.jsonl` 时注意其中含题面、模型原答、核验结果和可能的路线参数。避免发布私有数据。
 
 程序固定直接作答、只核验运营题、只核验路线和全部核验四套策略，用相同原答分别计分。程序按整套题选择一个策略，不按单题挑选答案。每轮总通过数都高于原答、且无单题累计通过次数下降才可胜出。优先比较最差一轮的增益，再比较总增益、额外模型调用量和策略复杂度。没有合格策略时返回 `direct`。输出中的 `diagnostics` 按实际核验结果汇总纠错、误改和剩余错误。旧计分卡没有文件摘要时 `evidence_bound` 为假，不能与带摘要的轮次混用。不同模型、配置和数据来源应分别评估。最后用独立保留题重新运行胜出的策略。此命令只给出建议，不自动安装。
 
-如需复核选择结果，用同一模型和配置对全新的 `./holdout.json` 重复上述评估循环，输出目录改成 `--out "../held-$round"`。然后同时传入两个保留集参数。
+如需避免路线提取的额外模型调用，请在开发集和保留集的**每一轮** `eval` 以及 `compete` 命令中都指定 `--verified operations`。模型仍会生成原答，核验在本地执行，路线题保留原答。回放只比较 `direct` 和 `operations`，沿用相同的胜出条件，不接受不同核验策略的记录混用。
+
+```bash
+for round in 1 2 3; do
+  icode rsi eval --dataset ./dev.json --profile ./agent.yaml -m my-model \
+    --verified operations --out "../local-$round" --json
+done
+icode rsi compete --verified operations --dataset ./dev.json --runs ../local-{1,2,3}/eval-*/scorecard.json --json
+```
+
+如需复核 `all` 记录的选择结果，用同一模型和配置对全新的 `./holdout.json` 重复第一段评估循环，输出目录改成 `--out "../held-$round"`。然后同时传入两个保留集参数。
 
 ```bash
 icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.json \
   --holdout-dataset ./holdout.json --holdout-runs ../held-{1,2,3}/eval-*/scorecard.json --json
 ```
 
-每组至少需要两轮带有两项摘要的完整 `--verified all` 记录。数据集、运行和会话 ID 均不可跨组复用。程序会对题面进行 Unicode 规范化、忽略大小写并合并多余空白，拒绝两组之间重复的题面。语义相同的改写仍需人工排查。
+每组至少需要两轮带有两项摘要的完整评测记录，两组的核验策略必须相同。数据集、运行和会话 ID 均不可跨组复用。程序会对题面进行 Unicode 规范化、忽略大小写并合并多余空白，拒绝两组之间重复的题面。语义相同的改写仍需人工排查。
 
 如果任一计分卡或单题核验记录带有 `execution_sha256`，两组所有计分卡和每题核验记录都必须包含相同的 64 位小写十六进制摘要。报告只列出一次该摘要。全部省略该字段的旧记录仍可一起比较，此时请手动核对答题模型、配置、推理强度和超时设置。
 

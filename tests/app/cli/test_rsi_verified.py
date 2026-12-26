@@ -23,6 +23,33 @@ def test_default_commands_keep_plain_evaluation() -> None:
     args = parser.parse_args(["compete", "--dataset", "d", "--runs", "a", "b", "--json"])
     assert args.runs == [Path("a"), Path("b")] and args.dataset == Path("d")
     assert args.max_extra_calls_per_round is None
+    assert args.verified == "all"
+
+
+def test_operations_only_competition_requires_explicit_evidence_mode(monkeypatch, tmp_path: Path, capsys) -> None:
+    monkeypatch.setattr(rsi, "_prepare_runtime", lambda: SimpleNamespace(loaded=object()))
+    context = rsi.build_rsi_service_context(tasks_root=tmp_path / "tasks")
+    monkeypatch.setattr(rsi, "build_rsi_service_context", lambda: context)
+    dev, cards = _runs(tmp_path, policy="operations")
+    held, runs = _runs(tmp_path, holdout=True, policy="operations")
+    base = [
+        "compete",
+        "--dataset",
+        str(dev),
+        "--runs",
+        *map(str, cards),
+        "--holdout-dataset",
+        str(held),
+        "--holdout-runs",
+        *map(str, runs),
+        "--json",
+    ]
+    assert rsi.main(base) == 1
+    assert "policy" in capsys.readouterr().err
+    assert rsi.main([*base, "--verified", "operations"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["winner"] == "operations" and report["holdout"]["status"] == "confirmed"
+    assert set(report["policies"]) == {"direct", "operations"}
 
 
 @pytest.mark.parametrize("value", ["-1", "1.5", "invalid"])
