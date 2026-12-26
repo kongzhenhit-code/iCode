@@ -178,23 +178,24 @@ def _round(dataset: RsiDataset, digest: str, path: Path, batch: _Batch) -> tuple
     return bound, replayed
 
 
-def _measure(name: str, rounds: list[dict[str, _Replay]], *, consistency: bool) -> dict[str, Any]:
+def _measure(name: str, rounds: list[dict[str, _Replay]], *, consistency: bool, budget: int | None) -> dict[str, Any]:
     counts, gains = [], []
     by_case: Counter[str] = Counter()
-    calls = 0
+    calls: list[int] = []
     for run in rounds:
         counts.append(sum(item.passed[name] for item in run.values()))
         gains.append(counts[-1] - sum(item.passed["direct"] for item in run.values()))
+        calls.append(sum(item.calls for item in run.values() if item.solver in _POLICIES[name]))
         for key, item in run.items():
             by_case[key] += item.passed[name] - item.passed["direct"]
-            if item.solver in _POLICIES[name]:
-                calls += item.calls
     regressed = sorted(key for key, gain in by_case.items() if gain < 0)
     blocked = []
     if name != "direct" and min(gains) <= 0:
         blocked.append("no_strict_gain_each_round")
     if regressed:
         blocked.append("case_regression")
+    if budget is not None and max(calls) > budget:
+        blocked.append("extra_call_budget_exceeded")
     total = len(rounds) * len(by_case)
     stats: dict[str, Any] = {
         "passed_per_round": counts,
@@ -203,12 +204,14 @@ def _measure(name: str, rounds: list[dict[str, _Replay]], *, consistency: bool) 
         "score": sum(counts) / total,
         "worst_gain": min(gains),
         "total_gain": sum(gains),
-        "extra_calls": calls,
+        "extra_calls": sum(calls),
         "regressed": regressed,
         "blocked_by": blocked,
     }
     if consistency:
         stats["passed_all_rounds"] = sum(all(run[key].passed[name] for run in rounds) for key in by_case)
+    if budget is not None:
+        stats["extra_calls_per_round"] = calls
     return stats
 
 
@@ -256,13 +259,16 @@ def compete(
     *,
     holdout_dataset: Path | None = None,
     holdout_runs: list[Path] | None = None,
+    max_extra_calls_per_round: int | None = None,
 ) -> dict[str, Any]:
     """Select on development drafts, then optionally confirm that one policy on fresh drafts."""
     _require((holdout_dataset is None) == (holdout_runs is None), "Pass --holdout-dataset and --holdout-runs together")
+    budget = max_extra_calls_per_round
+    _require(budget is None or (type(budget) is int and budget >= 0), "Call budget must be a non-negative integer")
     batch = _Batch()
     confirm = holdout_dataset is not None
     dataset, rounds, bound = _load(dataset_path, scorecards, batch, require_bound=confirm)
-    policies = {name: _measure(name, rounds, consistency=confirm) for name in _POLICIES}
+    policies = {name: _measure(name, rounds, consistency=confirm, budget=budget) for name in _POLICIES}
     eligible = [name for name in policies if not policies[name]["blocked_by"]]
 
     def rank(name: str) -> tuple[int, int, int]:
@@ -292,16 +298,18 @@ def compete(
     }
     if batch.execution is not None:
         result["execution_sha256"] = batch.execution
+    if budget is not None:
+        result["max_extra_calls_per_round"] = budget
     if holdout_dataset is None or holdout_runs is None:
         return result
 
     # Never rank the holdout. Only the development choice can displace direct.
     held, checks, held_bound = _load(holdout_dataset, holdout_runs, batch, require_bound=True, development=dataset)
-    compared = {"direct": _measure("direct", checks, consistency=True)}
+    compared = {"direct": _measure("direct", checks, consistency=True, budget=budget)}
     if selected == "direct":
         status, reasons = "no_candidate", ["no_eligible_development_policy"]
     else:
-        compared[selected] = _measure(selected, checks, consistency=True)
+        compared[selected] = _measure(selected, checks, consistency=True, budget=budget)
         reasons = compared[selected]["blocked_by"]
         status = "rejected" if reasons else "confirmed"
     result["development_winner"] = selected

@@ -50,6 +50,12 @@ def _add_help(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _extra_call_budget(value: str) -> int:
+    if not value.isdecimal():
+        raise argparse.ArgumentTypeError("expected a non-negative integer")
+    return int(value)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``chrys rsi`` parser."""
     parser = argparse.ArgumentParser(
@@ -216,6 +222,13 @@ def build_parser() -> argparse.ArgumentParser:
     race.add_argument("--holdout-dataset", type=Path, help="Independent dataset for confirming the selected policy")
     race.add_argument(
         "--holdout-runs", type=Path, nargs="+", help="At least two complete --verified all holdout scorecards"
+    )
+    race.add_argument(
+        "--max-extra-calls-per-round",
+        type=_extra_call_budget,
+        metavar="N",
+        help="Exclude policies exceeding N extra verification calls in any round of offline replay. "
+        "Live evaluation requests are unaffected.",
     )
     race.add_argument("--json", action="store_true", help="Emit JSON")
 
@@ -403,7 +416,11 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
             _write_stderr("Error: pass --holdout-dataset and --holdout-runs together")
             return 2
         decision = compete(
-            args.dataset, args.runs, holdout_dataset=args.holdout_dataset, holdout_runs=args.holdout_runs
+            args.dataset,
+            args.runs,
+            holdout_dataset=args.holdout_dataset,
+            holdout_runs=args.holdout_runs,
+            max_extra_calls_per_round=args.max_extra_calls_per_round,
         )
         lines = [f"winner={decision['winner']}"]
         if "holdout" in decision:
@@ -411,6 +428,14 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
             lines.extend([f"development_winner={decision['development_winner']}", f"holdout={held['status']}"])
             if held["blocked_by"]:
                 lines.append(f"blocked_by={','.join(held['blocked_by'])}")
+        if args.max_extra_calls_per_round is not None:
+            lines.append(f"max_extra_calls_per_round={args.max_extra_calls_per_round}")
+            for group, report in (("development", decision), ("holdout", decision.get("holdout", {}))):
+                for name, stats in report.get("policies", {}).items():
+                    calls = ",".join(map(str, stats["extra_calls_per_round"]))
+                    lines.append(f"{group}.{name}.extra_calls_per_round={calls}")
+                    if stats["blocked_by"]:
+                        lines.append(f"{group}.{name}.blocked_by={','.join(stats['blocked_by'])}")
         _emit(decision, as_json=args.json, lines=lines)
         return 0
     if args.command == "eval":

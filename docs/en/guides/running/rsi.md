@@ -141,6 +141,10 @@ If any scorecard or case verification includes `execution_sha256`, every scoreca
 
 The holdout compares only `development_winner` with `direct`. The final `winner` keeps the choice only if it beats `direct` every round and no case passes fewer times. Otherwise the result is `direct`, with no second selection. See `holdout.status` (`confirmed`, `rejected` or `no_candidate`) and `holdout.blocked_by`. Both `policies` and `holdout.policies` report passes per round, total extra calls and the number of cases passing every round (`passed_all_rounds`).
 
+Optionally add `--max-extra-calls-per-round N` to either `compete` command. Use a non-negative integer, for example `0` to allow only policies that need no extra model calls for verification. The limit applies to each replayed round separately. With a limit of `1`, counts of `[1, 1]` fit and `[2, 0]` exceed the limit. The report includes `extra_calls_per_round` for each policy and adds `extra_call_budget_exceeded` to `blocked_by` when applicable.
+
+Over-budget policies cannot win on the development set. If the selected policy exceeds the limit on the holdout, the final choice falls back to `direct` without another selection. This option only filters policies during offline replay. It does not restrict live `eval` requests or measure tokens or fees. Omit it for the original ranking and report format.
+
 ### 5. Run gated optimization
 
 ```bash

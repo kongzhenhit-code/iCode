@@ -27,16 +27,18 @@ _RESERVE = {
     "r": _SOURCE.replace("06:31", "06:30"),
     "x": "Repeat a phrase",
 }
-_EXPECTED = {"s": "1|6|3|F:1,Y:5", "q": "XZY|03-04 08:35|03-04 08:42|03-04 08:47", "r": _YX, "x": "ok"}
+_EXPECTED = {"s": "1|6|3|F:1,Y:5", "q": "XZY|03-04 08:35|03-04 08:42|03-04 08:47", "r": _YX, "t": _YX, "x": "ok"}
 _PRIVATE = "private draft"
 
 
 class _Drafts:
-    def __init__(self, n: int, wrong: str):
-        self.n, self.wrong = n, wrong
+    def __init__(self, n: int, wrong: str, blank: str):
+        self.n, self.wrong, self.blank = n, wrong, blank
 
     async def run_case(self, case: RsiCase, workdir: Path) -> CaseRunResult:
         draft = _PRIVATE if case.case_id in self.wrong else _EXPECTED[case.case_id] + "\n"
+        if case.case_id in self.blank:
+            draft = ""
         return CaseRunResult(case.case_id, draft, workdir, session_id=f"session-{self.n}-{case.case_id}")
 
 
@@ -47,6 +49,7 @@ def _runs(
     penalize: str = "",
     invalid_route: bool = False,
     holdout: bool = False,
+    blank_routes: tuple[str, ...] = (),
 ) -> tuple[Path, list[Path]]:
     async def complete(_prompt: str) -> str:
         return "{}" if invalid_route else json.dumps(_spec(deadline="06:30") if holdout else _spec())
@@ -56,7 +59,11 @@ def _runs(
         tmp_path.mkdir()
     path = tmp_path / "dataset.json"
     cases = []
-    for key, prompt in (_RESERVE if holdout else _PROMPTS).items():
+    prompts = _RESERVE if holdout else _PROMPTS
+    if blank_routes:
+        # Two route cases. An empty draft skips extraction, so the cost can vary by round.
+        prompts = {**prompts, "t": prompts["r"].replace("一辆车", "货车")}
+    for key, prompt in prompts.items():
         # Deliberately let one rubric prefer the incorrect draft to expose judge-driven selection.
         expect = {"response_contains": [_PRIVATE if key in penalize else _EXPECTED[key]]}
         cases.append({"case_id": key, "prompt": prompt, "evaluation": {"method": "script_based", "expect": expect}})
@@ -64,8 +71,9 @@ def _runs(
     path.write_text(json.dumps({"dataset_id": dataset_id, "cases": cases}), encoding="utf-8")
     dataset = load_dataset(path)
     cards = []
+    blanks = iter(blank_routes)
     for n, misses in enumerate(wrong, start=10 if holdout else 0):
-        runner = VerifiedRunner(_Drafts(n, misses), complete, policy="all", timeout=60)
+        runner = VerifiedRunner(_Drafts(n, misses, next(blanks, "")), complete, policy="all", timeout=60)
         result = asyncio.run(ScriptBasedEvaluator(runner).run_suite(dataset, output_dir=tmp_path / "runs"))
         cards.append(result.scorecard_path)
     return path, cards
@@ -147,6 +155,8 @@ def test_paired_results_and_costs(tmp_path: Path) -> None:
     assert result["winner"] == "all"
     assert "holdout" not in result and "development_winner" not in result
     assert "passed_all_rounds" not in stats["all"]
+    assert "max_extra_calls_per_round" not in result
+    assert all("extra_calls_per_round" not in policy for policy in stats.values())
     assert stats["direct"]["passed_per_round"] == [1, 2]
     assert stats["operations"]["passed_per_round"] == [3, 3]
     assert stats["routes"]["passed_per_round"] == [2, 3]
@@ -160,6 +170,45 @@ def test_paired_results_and_costs(tmp_path: Path) -> None:
     assert compete(path, cards[::-1])["winner"] == "all"
 
 
+def test_zero_budget_selects_the_best_free_policy_or_direct(tmp_path: Path) -> None:
+    dev = _runs(tmp_path)
+    assert compete(*dev)["winner"] == "all"
+    result = compete(*dev, max_extra_calls_per_round=0)
+    assert result["winner"] == "operations"
+    assert result["max_extra_calls_per_round"] == 0
+    for name, policy in result["policies"].items():
+        paid = name in {"routes", "all"}
+        assert policy["extra_calls_per_round"] == ([1, 1] if paid else [0, 0])
+        assert policy["blocked_by"] == (["extra_call_budget_exceeded"] if paid else [])
+    routes_only = _runs(tmp_path, ("r", "r"), holdout=True)
+    assert compete(*routes_only, max_extra_calls_per_round=0)["winner"] == "direct"
+
+
+def test_same_total_different_peaks_and_no_holdout_reselection(tmp_path: Path) -> None:
+    dev = _runs(tmp_path, ("sqrt", "sqrt"), blank_routes=("t", "r"))
+    held, runs = _runs(tmp_path, ("sqrt", "sqrt"), holdout=True, blank_routes=("", "rt"))
+    assert compete(held, runs)["winner"] == "all"
+    assert compete(held, runs, max_extra_calls_per_round=1)["winner"] == "operations"
+    result = compete(*dev, holdout_dataset=held, holdout_runs=runs, max_extra_calls_per_round=1)
+    assert result["development_winner"] == "all"
+    assert result["winner"] == "direct"
+    check = result["holdout"]
+    assert check["status"] == "rejected" and check["blocked_by"] == ["extra_call_budget_exceeded"]
+    assert set(check["policies"]) == {"direct", "all"}
+    selected, confirmed = result["policies"]["all"], check["policies"]["all"]
+    assert selected["extra_calls"] == confirmed["extra_calls"] == 2
+    assert selected["extra_calls_per_round"] == [1, 1]
+    assert confirmed["extra_calls_per_round"] == [2, 0]
+    assert confirmed["worst_gain"] > 0
+    assert compete(*dev, holdout_dataset=held, holdout_runs=runs, max_extra_calls_per_round=2)["winner"] == "all"
+
+
+@pytest.mark.parametrize("limit", [-1, True, 1.5, "1"])
+def test_invalid_call_budget_rejected_before_loading(limit) -> None:
+    with pytest.raises(RsiBadRequest, match="non-negative integer"):
+        compete(Path("unused"), [], max_extra_calls_per_round=limit)
+
+
 def test_confirm_fixed_policy_with_rounds_costs_and_consistency(tmp_path: Path) -> None:
     dev = _runs(tmp_path)
     reserve, runs = _runs(tmp_path, ("sqr", "sr", "q"), holdout=True)
@@ -169,6 +218,7 @@ def test_confirm_fixed_policy_with_rounds_costs_and_consistency(tmp_path: Path) 
     assert result["policies"]["all"]["passed_all_rounds"] == 4
     held = result["holdout"]
     assert held["status"] == "confirmed" and not held["blocked_by"]
+    assert "extra_calls_per_round" not in held["policies"]["all"]
     assert held["evidence_bound"] and held["rounds"] == 3
     assert set(held["policies"]) == {"direct", "all"}
     direct, selected = held["policies"]["direct"], held["policies"]["all"]
@@ -298,10 +348,13 @@ def test_ties_and_weak_round(tmp_path: Path, wrong: tuple[str, ...], winner: str
 
 
 def test_declined_route_still_costs_one_call(tmp_path: Path) -> None:
-    result = compete(*_runs(tmp_path, invalid_route=True))
+    dev = _runs(tmp_path, invalid_route=True)
+    result = compete(*dev)
     assert result["winner"] == "operations"
     assert result["policies"]["all"]["extra_calls"] == 2
     assert result["diagnostics"]["route.ungrounded"]["remaining"] == 2
+    budgeted = compete(*dev, max_extra_calls_per_round=0)
+    assert budgeted["policies"]["routes"]["blocked_by"] == ["no_strict_gain_each_round", "extra_call_budget_exceeded"]
 
 
 def test_net_gain_cannot_hide_per_case_regression(tmp_path: Path) -> None:

@@ -141,6 +141,10 @@ icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.j
 
 保留集只比较开发集选出的 `development_winner` 和 `direct`。所选策略必须每轮通过数均高于原答，且没有单题累计通过次数下降。否则最终 `winner` 回退为 `direct`，不再补选。查看 `holdout.status` 可区分确认通过（`confirmed`）、未通过（`rejected`）和开发集没有合格候选（`no_candidate`），原因见 `holdout.blocked_by`。`policies` 与 `holdout.policies` 均列出每轮通过数、额外调用总数和每轮都通过的题数（`passed_all_rounds`）。
 
+两种 `compete` 命令都可加上 `--max-extra-calls-per-round N`。上限为非负整数，例如 `0` 表示只允许无需额外模型调用的核验策略。上限逐轮计算。设为 `1` 时，`[1, 1]` 符合要求，`[2, 0]` 则超限。报告用 `extra_calls_per_round` 列出各策略每轮的额外调用次数，超限时在 `blocked_by` 中标记 `extra_call_budget_exceeded`。
+
+开发集超限的策略不能胜出。锁定策略在保留集超限时，最终结果回退到 `direct`，不再补选。这个参数只用于离线回放时筛选策略，不限制实时 `eval` 请求，也不衡量词元消耗或费用。省略时沿用原有排序和报告格式。
+
 ### 5. 运行门控优化
 
 ```bash
