@@ -124,6 +124,8 @@ Revision 4 adds two independent choices to the Chinese rules. To use names, add 
 
 By default, unfinished jobs count as late only when due by close. To count every unfinished job as late, replace the entire deadline clause with `完成晚于期限才算逾期，收工仍未完成的一律算逾期。` A job completed at its deadline stays on time. Unknown labels and conflicting rules leave the draft unchanged. JSON keeps the numeric and due-by-close rules. Replaying revisions 1–3 retains their original behavior.
 
+The selection verifier still considers at most 18 items. It stops exploring a partial choice when the remaining rows cannot satisfy the requirements or improve the best result. Equal scores can still win on resource priorities and the sorted item codes. A bonus that depends on a later row counts toward the upper bound.
+
 Revision 5 also reads CSV and Markdown tables after complete Chinese resource selection rules. Keep the column declaration in the rules and repeat it as a header. For `代号、工时、收益如下。` use `代号,工时,收益` or `| 代号 | 工时 | 收益 |` followed by `| --- | ---: | ---: |`. Use consistent pipe borders. CSV allows quoted fields. Put each item on one line.
 
 The identifier, one to four resources in order and score label must match the declaration, including `基础` when present. Specify each capacity once and use the same score name in the objective, tie rules and output. Missing cells, mismatched labels and extra instructions leave the draft unchanged. Whitespace tables and JSON keep their existing rules. Earlier records replay without the new formats.

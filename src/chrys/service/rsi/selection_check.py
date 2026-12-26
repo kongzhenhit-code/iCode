@@ -17,8 +17,9 @@ import csv
 import json
 import re
 import unicodedata
+from bisect import bisect_right
 from dataclasses import dataclass
-from itertools import combinations
+from itertools import accumulate
 
 _MAX_ITEMS = 18
 _MAX_RESOURCES = 4
@@ -359,6 +360,59 @@ def _render(names: str, usage: tuple[int, ...], score: int) -> str:
     return "|".join((names, *map(str, usage), str(score)))
 
 
+def _can_finish(p: _Problem, mask: int, available: int) -> bool:
+    """A required item may still appear later, even for cyclic dependencies."""
+    if any(mask & pair == pair for pair in p.excludes):
+        return False
+    if any(mask & trigger and available & need != need for trigger, need in p.requires):
+        return False
+    return all((mask & group).bit_count() <= hi and (available & group).bit_count() >= lo for group, lo, hi in p.groups)
+
+
+type _Rank = tuple[int, tuple[int, ...], str]
+
+
+def _suffix_ranks(p: _Problem, codes: str) -> list[list[_Rank]]:
+    """Best unconstrained base rank for every suffix and exact number of additions."""
+    empty: _Rank = (0, (0,) * len(p.tie_break), "")
+    ranks = [[empty] for _ in range(len(codes) + 1)]
+    for index in reversed(range(len(codes))):
+        code = codes[index]
+        row = p.items[code]
+        tail = ranks[index + 1]
+        for k in range(1, min(len(tail), p.count[1]) + 1):
+            score, usage, names = tail[k - 1]
+            totals = tuple(used + row[j] for used, j in zip(usage, p.tie_break, strict=True))
+            take = (score - row[-1], totals, code + names)
+            ranks[index].append(min(take, tail[k]) if k < len(tail) else take)
+    return ranks
+
+
+def _minimum_usage(p: _Problem, codes: str) -> list[list[int]]:
+    """For each resource independently, price the k cheapest rows in this suffix."""
+    return [list(accumulate(sorted(p.items[code][j] for code in codes), initial=0)) for j in range(len(p.capacity))]
+
+
+def _room(p: _Problem, usage: tuple[int, ...], prices: list[list[int]]) -> int:
+    # Rows may differ across resources. The smallest of their count limits
+    # is still an upper bound on the number that can fit simultaneously.
+    return min(
+        bisect_right(costs, limit - used) - 1 for costs, limit, used in zip(prices, p.capacity, usage, strict=True)
+    )
+
+
+def _add_item(p: _Problem, usage: tuple[int, ...], row: tuple[int, ...]) -> tuple[int, ...] | None:
+    totals = tuple(used + row[j] for j, used in enumerate(usage))
+    return totals if all(amount <= cap for amount, cap in zip(totals, p.capacity, strict=True)) else None
+
+
+def _bonus_limit(p: _Problem, mask: int, available: int) -> int:
+    # Apply penalties already incurred, but only count possible future rewards.
+    return sum(
+        points for group, points in p.bonuses if mask & group == group or (points > 0 and available & group == group)
+    )
+
+
 def solve_selection(prompt: str, draft: str, *, legacy: bool = False) -> tuple[str, str]:
     """Select a bounded optimum, then diagnose the submitted text independently."""
     if not isinstance(prompt, str) or len(prompt) > 16_384 or not isinstance(draft, str) or len(draft) > 8192:
@@ -374,19 +428,48 @@ def solve_selection(prompt: str, draft: str, *, legacy: bool = False) -> tuple[s
     p = _validate(raw)
     best = None
     answer = ""
-    for size in range(p.count[0], p.count[1] + 1):
-        for chosen in combinations(sorted(p.items), size):
-            result = _evaluate(p, chosen)
-            if result is None:
-                continue
-            usage, value = result
-            names = "".join(chosen)
-            rank = (-value, tuple(usage[i] for i in p.tie_break), names)
-            if best is None or rank < best:
-                best = rank
-                answer = _render(names, usage, value)
+    codes = "".join(sorted(p.items))
+    limits = _suffix_ranks(p, codes)
+    prices = [_minimum_usage(p, codes[i:]) for i in range(len(codes) + 1)]
+    suffix = [0] * (len(codes) + 1)
+    for i in reversed(range(len(codes))):
+        suffix[i] = suffix[i + 1] | _bit(codes[i])
+
+    def visit(index: int, names: str, mask: int, usage: tuple[int, ...], score: int) -> None:
+        nonlocal answer, best
+        slots = min(p.count[1] - len(names), _room(p, usage, prices[index]))
+        if len(names) + slots < p.count[0]:
+            return
+        available = mask | (suffix[index] if slots else 0)
+        if not _can_finish(p, mask, available):
+            return
+        # Relax resource and eligibility constraints, but keep the count and
+        # every tie-break. A fixed prefix preserves the suffix rank order.
+        required = max(0, p.count[0] - len(names))
+        cost, extra, letters = min(limits[index][required : slots + 1])
+        ceiling = score - cost + _bonus_limit(p, mask, available)
+        priority = tuple(usage[j] + v for j, v in zip(p.tie_break, extra, strict=True))
+        bound = (-ceiling, priority, names + letters)
+        if best is not None and bound >= best:
+            return
+        if not slots:
+            # At a leaf the empty suffix and the realized bonuses are exact.
+            best = bound
+            answer = _render(names, usage, ceiling)
+            return
+        code = codes[index]
+        row = p.items[code]
+        if (more := _add_item(p, usage, row)) is not None:
+            visit(index + 1, names + code, mask | _bit(code), more, score + row[-1])
+        visit(index + 1, names, mask, usage, score)
+
+    visit(0, "", 0, (0,) * len(p.capacity), 0)
     if best is None:
         raise ValueError("no feasible selection")
+    return _diagnose(p, answer, draft)
+
+
+def _diagnose(p: _Problem, answer: str, draft: str) -> tuple[str, str]:
     line = draft.removesuffix("\r\n") if draft.endswith("\r\n") else draft.removesuffix("\n")
     if line == answer:
         return answer, "verified"
