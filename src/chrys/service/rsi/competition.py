@@ -74,8 +74,14 @@ def _execution(record: dict[str, Any]) -> str | None:
 def _revision(record: dict[str, Any]) -> int | None:
     if "verifier_revision" not in record:
         return None
-    _match(record, verifier_revision=1)
-    return 1
+    from chrys.service.rsi import case_runner
+
+    value = record["verifier_revision"]
+    # Earlier runners did not publish their revision. They predate the
+    # parallel scheduler and cannot replay a later solver generation.
+    latest = getattr(case_runner, "VERIFIER_REVISION", 1)
+    _require(type(value) is int and 1 <= value <= latest, "Unsupported verifier_revision")
+    return value
 
 
 @dataclass(slots=True)

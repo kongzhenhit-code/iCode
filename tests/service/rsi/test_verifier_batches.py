@@ -41,7 +41,7 @@ def test_require_consistency_even_for_an_unsupported_last_case(tmp_path: Path) -
         compete(dataset, cards)
 
 
-@pytest.mark.parametrize("version", [None, True, 1.0, "1", 0, 2])
+@pytest.mark.parametrize("version", [None, True, 1.0, "1", 0, -1, 3])
 def test_bad_revision_on_every_record_does_not_make_it_valid(tmp_path: Path, version: object) -> None:
     dataset, cards = _runs(tmp_path)
     for path in cards:
@@ -75,4 +75,12 @@ def test_seeded_workspace_is_not_bound_by_digest_of_its_path(tmp_path: Path) -> 
         report["dataset_sha256"] = hashlib.sha256(raw.encode()).hexdigest()
         card.write_text(json.dumps(report), encoding="utf-8")
     with pytest.raises(RsiBadRequest, match="workdir"):
+        compete(path, cards)
+
+
+def test_verifier_revisions_are_not_interchangeable(tmp_path: Path) -> None:
+    path, cards = _runs(tmp_path)
+    _set_revision(cards[0], 1)
+    _set_revision(cards[1], 2)
+    with pytest.raises(RsiBadRequest, match="verifier_revision"):
         compete(path, cards)
