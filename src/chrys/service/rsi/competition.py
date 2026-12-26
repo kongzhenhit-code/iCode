@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -154,7 +155,7 @@ def _round(
     return bound, replayed
 
 
-def _measure(name: str, rounds: list[dict[str, _Replay]]) -> dict[str, Any]:
+def _measure(name: str, rounds: list[dict[str, _Replay]], *, consistency: bool) -> dict[str, Any]:
     counts, gains = [], []
     by_case: Counter[str] = Counter()
     calls = 0
@@ -172,7 +173,7 @@ def _measure(name: str, rounds: list[dict[str, _Replay]]) -> dict[str, Any]:
     if regressed:
         blocked.append("case_regression")
     total = len(rounds) * len(by_case)
-    return {
+    stats: dict[str, Any] = {
         "passed_per_round": counts,
         "passed": sum(counts),
         "total": total,
@@ -183,15 +184,33 @@ def _measure(name: str, rounds: list[dict[str, _Replay]]) -> dict[str, Any]:
         "regressed": regressed,
         "blocked_by": blocked,
     }
+    if consistency:
+        stats["passed_all_rounds"] = sum(all(run[key].passed[name] for run in rounds) for key in by_case)
+    return stats
 
 
-def compete(dataset_path: Path, scorecards: list[Path]) -> dict[str, Any]:
-    """Audit complete, independent --verified all runs and choose a single global policy."""
-    _require(len(scorecards) >= 2, "Competition requires at least two rounds")
-    runs: set[str] = set()
-    sessions: set[str] = set()
+def _normalize(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def _load(
+    dataset_path: Path,
+    scorecards: list[Path],
+    runs: set[str],
+    sessions: set[str],
+    *,
+    require_bound: bool,
+    development: RsiDataset | None = None,
+) -> tuple[RsiDataset, list[dict[str, _Replay]], bool]:
+    _require(len(scorecards) >= 2, "Competition requires at least two rounds per dataset")
     try:
         dataset = parse_dataset(_read(dataset_path.read_text(encoding="utf-8")), source_path=dataset_path.resolve())
+        if development is not None:
+            _require(_normalize(dataset.dataset_id) != _normalize(development.dataset_id), "Repeated dataset ID")
+            prompts = {_normalize(case.prompt) for case in development.cases}
+            _require(
+                prompts.isdisjoint(_normalize(case.prompt) for case in dataset.cases), "Overlapping holdout prompts"
+            )
         for case in dataset.cases:
             allowed = not case.script and case.raw["evaluation"]["expect"].keys() <= _TEXT_CHECKS
             _require(allowed, "Competition supports only declarative response checks")
@@ -204,8 +223,25 @@ def compete(dataset_path: Path, scorecards: list[Path]) -> dict[str, Any]:
         raise RsiBadRequest("Invalid competition dataset, scorecard or case record") from None
 
     _require(len({bound for bound, _ in evidence}) == 1, "Cannot mix legacy and digest-bound competition runs")
-    rounds = [run for _, run in evidence]
-    policies = {name: _measure(name, rounds) for name in _POLICIES}
+    bound = evidence[0][0]
+    _require(not require_bound or bound, "Holdout confirmation requires digest-bound runs for both datasets")
+    return dataset, [run for _, run in evidence], bound
+
+
+def compete(
+    dataset_path: Path,
+    scorecards: list[Path],
+    *,
+    holdout_dataset: Path | None = None,
+    holdout_runs: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Select on development drafts, then optionally confirm that one policy on fresh drafts."""
+    _require((holdout_dataset is None) == (holdout_runs is None), "Pass --holdout-dataset and --holdout-runs together")
+    runs: set[str] = set()
+    sessions: set[str] = set()
+    confirm = holdout_dataset is not None
+    dataset, rounds, bound = _load(dataset_path, scorecards, runs, sessions, require_bound=confirm)
+    policies = {name: _measure(name, rounds, consistency=confirm) for name in _POLICIES}
     eligible = [name for name in policies if not policies[name]["blocked_by"]]
 
     def rank(name: str) -> tuple[int, int, int]:
@@ -223,12 +259,39 @@ def compete(dataset_path: Path, scorecards: list[Path]) -> dict[str, Any]:
                 introduced=int(before and not after),
                 remaining=int(not after),
             )
-    return {
+    selected = max(eligible, key=rank)
+    result: dict[str, Any] = {
         "dataset_id": dataset.dataset_id,
-        "evidence_bound": evidence[0][0],
+        "evidence_bound": bound,
         "rounds": len(rounds),
         "cases_per_round": dataset.sample_count,
-        "winner": max(eligible, key=rank),
+        "winner": selected,
         "policies": policies,
         "diagnostics": {k: dict(v) for k, v in sorted(diagnostics.items())},
     }
+    if holdout_dataset is None or holdout_runs is None:
+        return result
+
+    # Never rank the holdout. Only the development choice can displace direct.
+    held, checks, held_bound = _load(
+        holdout_dataset, holdout_runs, runs, sessions, require_bound=True, development=dataset
+    )
+    compared = {"direct": _measure("direct", checks, consistency=True)}
+    if selected == "direct":
+        status, reasons = "no_candidate", ["no_eligible_development_policy"]
+    else:
+        compared[selected] = _measure(selected, checks, consistency=True)
+        reasons = compared[selected]["blocked_by"]
+        status = "rejected" if reasons else "confirmed"
+    result["development_winner"] = selected
+    result["winner"] = "direct" if reasons else selected
+    result["holdout"] = {
+        "dataset_id": held.dataset_id,
+        "evidence_bound": held_bound,
+        "rounds": len(checks),
+        "cases_per_round": held.sample_count,
+        "status": status,
+        "blocked_by": reasons,
+        "policies": compared,
+    }
+    return result

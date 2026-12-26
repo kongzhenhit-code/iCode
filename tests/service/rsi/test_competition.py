@@ -21,6 +21,12 @@ from tests.service.rsi.test_operations_check import _QUEUE, _STOCK
 from tests.service.rsi.test_route_check import _SOURCE, _YX, _spec
 
 _PROMPTS = {"s": _STOCK, "q": _QUEUE, "r": _SOURCE, "x": "Repeat a word"}
+_RESERVE = {
+    "s": _STOCK.replace("2 - 8 1", "2 - 9 1"),
+    "q": _QUEUE.replace("12:20", "12:25"),
+    "r": _SOURCE.replace("06:31", "06:30"),
+    "x": "Repeat a phrase",
+}
 _EXPECTED = {"s": "1|6|3|F:1,Y:5", "q": "XZY|03-04 08:35|03-04 08:42|03-04 08:47", "r": _YX, "x": "ok"}
 _PRIVATE = "private draft"
 
@@ -35,21 +41,30 @@ class _Drafts:
 
 
 def _runs(
-    tmp_path: Path, wrong: tuple[str, ...] = ("sqr", "sr"), *, penalize: str = "", invalid_route: bool = False
+    tmp_path: Path,
+    wrong: tuple[str, ...] = ("sqr", "sr"),
+    *,
+    penalize: str = "",
+    invalid_route: bool = False,
+    holdout: bool = False,
 ) -> tuple[Path, list[Path]]:
     async def complete(_prompt: str) -> str:
-        return "{}" if invalid_route else json.dumps(_spec())
+        return "{}" if invalid_route else json.dumps(_spec(deadline="06:30") if holdout else _spec())
 
+    if holdout:
+        tmp_path = tmp_path / "reserve"
+        tmp_path.mkdir()
     path = tmp_path / "dataset.json"
     cases = []
-    for key, prompt in _PROMPTS.items():
+    for key, prompt in (_RESERVE if holdout else _PROMPTS).items():
         # Deliberately let one rubric prefer the incorrect draft to expose judge-driven selection.
         expect = {"response_contains": [_PRIVATE if key in penalize else _EXPECTED[key]]}
         cases.append({"case_id": key, "prompt": prompt, "evaluation": {"method": "script_based", "expect": expect}})
-    path.write_text(json.dumps({"dataset_id": "suite", "cases": cases}), encoding="utf-8")
+    dataset_id = "reserve" if holdout else "suite"
+    path.write_text(json.dumps({"dataset_id": dataset_id, "cases": cases}), encoding="utf-8")
     dataset = load_dataset(path)
     cards = []
-    for n, misses in enumerate(wrong):
+    for n, misses in enumerate(wrong, start=10 if holdout else 0):
         runner = VerifiedRunner(_Drafts(n, misses), complete, policy="all", timeout=60)
         result = asyncio.run(ScriptBasedEvaluator(runner).run_suite(dataset, output_dir=tmp_path / "runs"))
         cards.append(result.scorecard_path)
@@ -61,6 +76,8 @@ def test_paired_results_and_costs(tmp_path: Path) -> None:
     result = compete(path, cards)
     stats = result["policies"]
     assert result["winner"] == "all"
+    assert "holdout" not in result and "development_winner" not in result
+    assert "passed_all_rounds" not in stats["all"]
     assert stats["direct"]["passed_per_round"] == [1, 2]
     assert stats["operations"]["passed_per_round"] == [3, 3]
     assert stats["routes"]["passed_per_round"] == [2, 3]
@@ -72,6 +89,98 @@ def test_paired_results_and_costs(tmp_path: Path) -> None:
     assert result["diagnostics"]["stock.format"]["corrected"] == 2
     assert _PRIVATE not in json.dumps(result)
     assert compete(path, cards[::-1])["winner"] == "all"
+
+
+def test_confirm_fixed_policy_with_rounds_costs_and_consistency(tmp_path: Path) -> None:
+    dev = _runs(tmp_path)
+    reserve, runs = _runs(tmp_path, ("sqr", "sr", "q"), holdout=True)
+    result = compete(*dev, holdout_dataset=reserve, holdout_runs=runs)
+    assert result["winner"] == result["development_winner"] == "all"
+    assert result["policies"]["direct"]["passed_all_rounds"] == 1
+    assert result["policies"]["all"]["passed_all_rounds"] == 4
+    held = result["holdout"]
+    assert held["status"] == "confirmed" and not held["blocked_by"]
+    assert held["evidence_bound"] and held["rounds"] == 3
+    assert set(held["policies"]) == {"direct", "all"}
+    direct, selected = held["policies"]["direct"], held["policies"]["all"]
+    assert direct["passed_per_round"] == [1, 2, 3] and selected["passed_per_round"] == [4, 4, 4]
+    assert direct["extra_calls"] == 0 and selected["extra_calls"] == 3
+    assert direct["passed_all_rounds"] == 1 and selected["passed_all_rounds"] == 4
+    assert _PRIVATE not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    ("dev_wrong", "selected", "held_wrong", "penalize", "reason"),
+    [
+        (("s", "q"), "operations", ("sr", "r"), "", "no_strict_gain_each_round"),
+        (("sqr", "sr"), "all", ("sqr", "sqr"), "r", "case_regression"),
+        (("", ""), "direct", ("sqr", "sr"), "", "no_eligible_development_policy"),
+    ],
+)
+def test_never_replace_a_failed_choice_with_a_holdout_winner(
+    tmp_path: Path, dev_wrong, selected, held_wrong, penalize, reason
+) -> None:
+    dev = _runs(tmp_path, dev_wrong)
+    reserve, runs = _runs(tmp_path, held_wrong, holdout=True, penalize=penalize)
+    assert compete(reserve, runs)["winner"] not in {"direct", selected}
+    result = compete(*dev, holdout_dataset=reserve, holdout_runs=runs)
+    assert result["winner"] == "direct" and result["development_winner"] == selected
+    held = result["holdout"]
+    assert held["status"] == ("no_candidate" if selected == "direct" else "rejected")
+    assert held["blocked_by"] == [reason]
+    assert set(held["policies"]) == {"direct", selected}
+    if reason == "case_regression":
+        assert held["policies"][selected]["regressed"] == ["r"]
+        assert held["policies"][selected]["worst_gain"] > 0
+
+
+def test_confirmation_needs_two_rounds_and_both_options(tmp_path: Path) -> None:
+    dev, cards = _runs(tmp_path)
+    reserve, runs = _runs(tmp_path, holdout=True)
+    with pytest.raises(RsiBadRequest, match="together"):
+        compete(dev, cards, holdout_dataset=reserve)
+    with pytest.raises(RsiBadRequest, match="together"):
+        compete(dev, cards, holdout_runs=runs)
+    for left, right in ((cards[:1], runs), (cards, runs[:1])):
+        with pytest.raises(RsiBadRequest, match="two rounds"):
+            compete(dev, left, holdout_dataset=reserve, holdout_runs=right)
+
+
+@pytest.mark.parametrize("legacy", ["development", "holdout"])
+def test_both_datasets_require_digest_binding(tmp_path: Path, legacy: str) -> None:
+    dev, cards = _runs(tmp_path)
+    reserve, runs = _runs(tmp_path, holdout=True)
+    for path in cards if legacy == "development" else runs:
+        card = json.loads(path.read_text(encoding="utf-8"))
+        del card["cases_sha256"], card["dataset_sha256"]
+        path.write_text(json.dumps(card), encoding="utf-8")
+    with pytest.raises(RsiBadRequest, match="digest-bound"):
+        compete(dev, cards, holdout_dataset=reserve, holdout_runs=runs)
+
+
+@pytest.mark.parametrize("field", ["dataset_id", "prompt", "run_id", "session_id"])
+def test_disjoint_datasets_prompts_and_runs(tmp_path: Path, field: str) -> None:
+    dev, cards = _runs(tmp_path)
+    reserve, runs = _runs(tmp_path, holdout=True)
+    if field in {"dataset_id", "prompt"}:
+        dataset = json.loads(reserve.read_text(encoding="utf-8"))
+        if field == "dataset_id":
+            dataset["dataset_id"] = "suite"
+        else:
+            dataset["cases"][-1]["prompt"] = "  \uff32epeat  \n a   WORD  "
+        reserve.write_text(json.dumps(dataset), encoding="utf-8")
+    else:
+        card = json.loads(runs[0].read_text(encoding="utf-8"))
+        if field == "run_id":
+            card["run_id"] = json.loads(cards[-1].read_text(encoding="utf-8"))["run_id"]
+        else:
+            details = runs[0].with_name("cases.jsonl")
+            changed = details.read_text(encoding="utf-8").replace("session-10-s", "session-0-s")
+            details.write_text(changed, encoding="utf-8")
+            card["cases_sha256"] = hashlib.sha256(details.read_bytes()).hexdigest()
+        runs[0].write_text(json.dumps(card), encoding="utf-8")
+    with pytest.raises(RsiBadRequest, match=r"Overlapping holdout prompts|Repeated"):
+        compete(dev, cards, holdout_dataset=reserve, holdout_runs=runs)
 
 
 def test_binding_requires_a_complete_pair_for_every_round_or_none(tmp_path: Path) -> None:

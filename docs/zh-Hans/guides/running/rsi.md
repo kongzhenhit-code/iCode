@@ -128,6 +128,17 @@ icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.j
 
 程序固定直接作答、只核验运营题、只核验路线和全部核验四套策略，用相同原答分别计分。程序按整套题选择一个策略，不按单题挑选答案。每轮总通过数都高于原答、且无单题累计通过次数下降才可胜出。优先比较最差一轮的增益，再比较总增益、额外模型调用量和策略复杂度。没有合格策略时返回 `direct`。输出中的 `diagnostics` 按实际核验结果汇总纠错、误改和剩余错误。旧计分卡没有文件摘要时 `evidence_bound` 为假，不能与带摘要的轮次混用。不同模型、配置和数据来源应分别评估。最后用独立保留题重新运行胜出的策略。此命令只给出建议，不自动安装。
 
+如需复核选择结果，用同一模型和配置对全新的 `./holdout.json` 重复上述评估循环，输出目录改成 `--out "../held-$round"`。然后同时传入两个保留集参数。
+
+```bash
+icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.json \
+  --holdout-dataset ./holdout.json --holdout-runs ../held-{1,2,3}/eval-*/scorecard.json --json
+```
+
+每组至少需要两轮带有两项摘要的完整 `--verified all` 记录。数据集、运行和会话 ID 均不可跨组复用。程序会对题面进行 Unicode 规范化、忽略大小写并合并多余空白，拒绝两组之间重复的题面。语义相同的改写仍需人工排查。
+
+保留集只比较开发集选出的 `development_winner` 和 `direct`。所选策略必须每轮通过数均高于原答，且没有单题累计通过次数下降。否则最终 `winner` 回退为 `direct`，不再补选。查看 `holdout.status` 可区分确认通过（`confirmed`）、未通过（`rejected`）和开发集没有合格候选（`no_candidate`），原因见 `holdout.blocked_by`。`policies` 与 `holdout.policies` 均列出每轮通过数、额外调用总数和每轮都通过的题数（`passed_all_rounds`）。
+
 ### 5. 运行门控优化
 
 ```bash

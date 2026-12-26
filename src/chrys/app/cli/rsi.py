@@ -213,6 +213,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_help(race)
     race.add_argument("--dataset", required=True, type=Path)
     race.add_argument("--runs", required=True, type=Path, nargs="+", help="Full scorecards from --verified all")
+    race.add_argument("--holdout-dataset", type=Path, help="Independent dataset for confirming the selected policy")
+    race.add_argument(
+        "--holdout-runs", type=Path, nargs="+", help="At least two complete --verified all holdout scorecards"
+    )
     race.add_argument("--json", action="store_true", help="Emit JSON")
 
     install = commands.add_parser(
@@ -395,8 +399,19 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
     if args.command == "compete":
         from chrys.service.rsi.competition import compete
 
-        decision = compete(args.dataset, args.runs)
-        _emit(decision, as_json=args.json, lines=[f"winner={decision['winner']}"])
+        if (args.holdout_dataset is None) != (args.holdout_runs is None):
+            _write_stderr("Error: pass --holdout-dataset and --holdout-runs together")
+            return 2
+        decision = compete(
+            args.dataset, args.runs, holdout_dataset=args.holdout_dataset, holdout_runs=args.holdout_runs
+        )
+        lines = [f"winner={decision['winner']}"]
+        if "holdout" in decision:
+            held = decision["holdout"]
+            lines.extend([f"development_winner={decision['development_winner']}", f"holdout={held['status']}"])
+            if held["blocked_by"]:
+                lines.append(f"blocked_by={','.join(held['blocked_by'])}")
+        _emit(decision, as_json=args.json, lines=lines)
         return 0
     if args.command == "eval":
         return asyncio.run(_eval(ctx, args, prepared))

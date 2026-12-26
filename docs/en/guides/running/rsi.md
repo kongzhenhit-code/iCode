@@ -128,6 +128,17 @@ icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.j
 
 The command scores four fixed policies on shared drafts and chooses one for the full dataset. A winner must beat direct answers in every round without reducing any case's pass count. Rank by worst round gain, total gain, fewer extra calls, then simpler coverage. If no policy qualifies, the result is `direct`. Inspect `diagnostics` for corrections, introduced errors and remaining failures by reason. Legacy results have `evidence_bound=false` and cannot be mixed with digest-bound runs. Keep different models and profiles separate. Run the recommended policy again on independent held-out examples before adoption. No profile is installed automatically.
 
+To confirm the choice, run the same evaluation loop on fresh questions in `./holdout.json` with `--out "../held-$round"`. Keep the model and profile fixed. Supply both holdout flags together.
+
+```bash
+icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.json \
+  --holdout-dataset ./holdout.json --holdout-runs ../held-{1,2,3}/eval-*/scorecard.json --json
+```
+
+Each dataset needs at least two complete `--verified all` runs with both digests. Use distinct dataset IDs, run IDs and session IDs. The command rejects shared prompts after Unicode normalization, case folding and whitespace cleanup. Check for paraphrases yourself.
+
+The holdout compares only `development_winner` with `direct`. The final `winner` keeps the choice only if it beats `direct` every round and no case passes fewer times. Otherwise the result is `direct`, with no second selection. See `holdout.status` (`confirmed`, `rejected` or `no_candidate`) and `holdout.blocked_by`. Both `policies` and `holdout.policies` report passes per round, total extra calls and the number of cases passing every round (`passed_all_rounds`).
+
 ### 5. Run gated optimization
 
 ```bash
