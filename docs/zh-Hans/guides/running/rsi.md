@@ -259,6 +259,14 @@ icode rsi delete rsi-<id>
 
 评测结果写入输出目录下的 `eval-<id>/scorecard.json` 与 `cases.jsonl`。
 
+### 查看会话令牌用量
+
+每次尝试结束后，无界面评测会在关闭会话前读取一次累计计数，失败或超时也会读取。`cases.jsonl` 中的 `session_usage_attempts` 按尝试顺序记录用量，缺失的位置为 `null`。整题没有观测值时省略该字段。整套评测均无观测值时，评分表省略 `session_usage`。旧版文件也可能没有这两项。
+
+比较总量前，请先查看 `session_usage` 中的已观测次数 `observed_attempts` 和缺失次数 `missing_attempts`。`input_tokens`、`output_tokens` 和 `total_tokens` 分别累加已观测尝试的计数，包含失败的尝试。服务商可能只报告总量，输入和输出计数均为 0 时，总量也可能大于 0。缓存命中量 `cache_hit_tokens` 已计入输入用量，报告为零时保留 0，完全没有缓存数据时为 `null`。`cache_reported_attempts` 表示有缓存计数的尝试次数。部分尝试缺少缓存数据时，小计仅包含已报告的缓存命中量，无法据此计算完整费用。
+
+会话计数包含记在该会话下的子调用。独立的路线提取和提案调用在会话之外。服务商可能遗漏部分调用的用量，优化评分表也只涵盖当前采用的用例记录。实际费用以服务商账单为准。
+
 ### 核对重试消耗
 
 每份评分表中的 `verification_extra_calls` 统计核验器调用路线提取的总次数，包含失败的尝试。例如，第一次超时、第二次成功，合计为 2，最终送评答案的 `verification.extra_calls` 仍为 1。连续失败时可能没有送评答案。

@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
@@ -29,11 +32,17 @@ from chrys.service.profiles.agents.schema import AgentProfile, CompactionConfig,
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.rsi.case_runner import case_sessions_dir
-from chrys.service.rsi.dataset import RsiCase, ScriptExpect
+from chrys.service.rsi.dataset import RsiCase, ScriptExpect, load_dataset
+from chrys.service.rsi.evaluator import ScriptBasedEvaluator
+from chrys.service.rsi.verified import VerifiedRunner
+from chrys.service.session.runtime_metadata import SessionRuntimeMetadata
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 
 class _FakeEngine:
+    def __init__(self) -> None:
+        self.session = SimpleNamespace(runtime_meta=SessionRuntimeMetadata())
+
     def pin_model_profile(self) -> None:
         return None
 
@@ -73,6 +82,8 @@ class _FakeHost:
 
     async def shutdown(self) -> None:
         self.shut_down = True
+        # The runner must capture an immutable snapshot before shutdown.
+        self.engine.session.runtime_meta.total_session_tokens = 999999
 
 
 def _case() -> RsiCase:
@@ -269,3 +280,147 @@ async def test_agent_git_reaches_no_repository_of_the_caller(
     assert _git_out(user_repo, "rev-parse", "HEAD") == head
     assert (user_repo / "README.md").read_text(encoding="utf-8") == "unsaved work"
     assert {key: os.environ.get(key) for key in exported} == exported
+
+
+def _supply_usage(monkeypatch, host_type, attempts):
+    remaining = iter(attempts)
+
+    async def run(host, message, *, timeout):
+        meta, outcome = next(remaining)
+        host.engine.session.runtime_meta = meta
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return HeadlessRunResult(text=outcome, session_id="session")
+
+    monkeypatch.setattr(host_type, "run_until_final", run)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["ok", TimeoutError("late"), RuntimeError("failed"), _turn_failed("upstream", ErrorKind.SERVER_ERROR)],
+)
+async def test_snapshot_uses_session_counters_before_shutdown(tmp_path, monkeypatch, fake_host, outcome):
+    meta = SessionRuntimeMetadata()
+    meta.record_usage(15, input_tokens=12, output_tokens=3, cache_hit_tokens=5)
+    meta.record_usage(9, input_tokens=8, output_tokens=1, local_tokens=900, use_local_context_estimate=True)
+    meta.accumulate_invocation_usage(10, input_tokens=6, output_tokens=4, authoritative_total=11)
+    _supply_usage(monkeypatch, fake_host, [(meta, outcome)])
+    result = await rsi_headless.HeadlessCaseRunner(agent="Code", timeout=0).run_case(_case(), tmp_path / "case")
+    assert result.ok is (outcome == "ok")
+    assert fake_host.created[0].shut_down
+    assert asdict(result.session_usage) == {
+        "input_tokens": 26,
+        "output_tokens": 8,
+        "total_tokens": 35,
+        "cache_hit_tokens": 5,
+    }
+
+
+async def _usage_suite(tmp_path, runner, count=1):
+    path = tmp_path / "usage.json"
+    cases = [
+        {
+            "case_id": f"job{i}",
+            "prompt": "Reply in one word",
+            "evaluation": {"method": "script_based", "expect": {"response_contains": ["ok"]}},
+        }
+        for i in range(count)
+    ]
+    path.write_text(json.dumps({"dataset_id": "usage", "cases": cases}), encoding="utf-8")
+    suite = await ScriptBasedEvaluator(runner).run_suite(load_dataset(path), output_dir=tmp_path / "out")
+    raw = suite.cases_path.read_bytes()
+    card = json.loads(suite.scorecard_path.read_bytes())
+    if "session_usage" in card:
+        assert card["cases_sha256"] == hashlib.sha256(raw).hexdigest()
+        canonical = json.dumps(cases, sort_keys=True, separators=(",", ":")).encode()
+        assert card["dataset_sha256"] == hashlib.sha256(canonical).hexdigest()
+    return card, list(map(json.loads, raw.splitlines()))
+
+
+@pytest.mark.parametrize("observed_first", [False, True])
+async def test_session_usage_keeps_missing_retry_slot_and_cache_zero(tmp_path, monkeypatch, fake_host, observed_first):
+    metas = [SessionRuntimeMetadata(), SessionRuntimeMetadata()]
+    metas[0 if observed_first else 1].record_usage(7, input_tokens=5, output_tokens=2, cache_hit_tokens=0)
+    _supply_usage(
+        monkeypatch, fake_host, [(metas[0], TimeoutError()), (metas[1], "ok"), (SessionRuntimeMetadata(), "ok")]
+    )
+    card, rows = await _usage_suite(tmp_path, rsi_headless.HeadlessCaseRunner(agent="Code", timeout=0), 2)
+    observed = {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7, "cache_hit_tokens": 0}
+    assert rows[0]["session_usage_attempts"] == ([observed, None] if observed_first else [None, observed])
+    assert rows[0]["attempts"] == card["passed"] == 2
+    assert "verification_extra_calls" not in card
+    assert card["session_usage"] == {
+        **observed,
+        "observed_attempts": 1,
+        "missing_attempts": 2,
+        "cache_reported_attempts": 1,
+    }
+
+
+async def test_both_failed_attempts_count_once_even_without_verification(tmp_path, monkeypatch, fake_host):
+    attempts = []
+    for tokens in (12, 7):
+        meta = SessionRuntimeMetadata()
+        meta.record_usage(tokens, input_tokens=tokens)
+        attempts.append((meta, TimeoutError()))
+    _supply_usage(monkeypatch, fake_host, attempts)
+
+    async def forbidden(_: str) -> str:
+        pytest.fail("No extraction on a failed draft")
+
+    runner = VerifiedRunner(
+        rsi_headless.HeadlessCaseRunner(agent="Code", timeout=0), forbidden, policy="all", timeout=5
+    )
+    card, [row] = await _usage_suite(tmp_path, runner)
+    assert not row["passed"] and row["findings"][0]["code"] == "case_timeout"
+    assert "verification_attempts" not in row
+    assert [u["input_tokens"] for u in row["session_usage_attempts"]] == [12, 7]
+    assert card["session_usage"] == {
+        "input_tokens": 19,
+        "output_tokens": 0,
+        "total_tokens": 19,
+        "cache_hit_tokens": None,
+        "observed_attempts": 2,
+        "missing_attempts": 0,
+        "cache_reported_attempts": 0,
+    }
+
+
+async def test_no_session_observation_preserves_legacy_output(tmp_path, fake_host):
+    card, [row] = await _usage_suite(tmp_path, rsi_headless.HeadlessCaseRunner(agent="Code"))
+    assert "session_usage" not in card and "session_usage_attempts" not in row
+    assert "cases_sha256" not in card and "dataset_sha256" not in card
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_live_session_reports_mock_provider_usage(tmp_path, monkeypatch, stream):
+    # Chat Completions supplies both normalized and provider-specific cache counters.
+    usage = {
+        "input_token_count": 20,
+        "output_token_count": 6,
+        "cache_read_input_token_count": 4,
+        "prompt/cached_tokens": 4,
+    }
+    client = MockChatClient(responses=[MockResponse(text="ok", usage_details=usage)])
+
+    async def create_client(_profile=None, **_kwargs):
+        return client
+
+    monkeypatch.setattr(builder_module, "create_client", create_client)
+    models = ModelProfileRegistry()
+    models.register(ModelProfile(id="mock", name="mock", provider="mock", model_id="mock", stream=stream))
+    agents = AgentProfileRegistry()
+    agents.register(AgentProfile(name="Probe", instructions="Reply briefly", tools=ToolsConfig(builtins=[])))
+    runner = rsi_headless.HeadlessCaseRunner(
+        agent="Probe",
+        settings=Settings(model_profile="mock"),
+        model_registry=models,
+        agent_registry=agents,
+        timeout=ENGINE_TURN_TIMEOUT,
+    )
+    card, [row] = await _usage_suite(tmp_path, runner)
+    assert row["passed"], row["error"]
+    assert row["session_usage_attempts"] == [
+        {"input_tokens": 20, "output_tokens": 6, "total_tokens": 26, "cache_hit_tokens": 4}
+    ]
+    assert card["session_usage"]["total_tokens"] == 26

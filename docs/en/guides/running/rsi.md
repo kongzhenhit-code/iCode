@@ -259,6 +259,14 @@ icode rsi delete rsi-<id>
 
 Evaluation artifacts are written to `eval-<id>/scorecard.json` and `cases.jsonl` under the output directory.
 
+### Read session token usage
+
+For each attempt, headless evaluation takes one snapshot of the session counters before shutdown, even after an error or timeout. In `cases.jsonl`, `session_usage_attempts` follows attempt order. A `null` slot indicates missing data. A row with no observations omits this field. The scorecard omits `session_usage` when the whole suite lacks observations. Older files may also omit both fields.
+
+In `session_usage`, check `observed_attempts` and `missing_attempts` before comparing totals. The sums of `input_tokens`, `output_tokens` and `total_tokens` cover the observed attempts, including failed ones. A provider may report only a total. In that case the input and output counters can both be zero even when the total is positive. `cache_hit_tokens` counts cached input already included in usage. Zero means a reported zero. It is `null` when no attempt reported cache hits. `cache_reported_attempts` counts attempts with cache data. When some attempts lack cache data, the sum includes only known cache reads. It cannot establish the total charge.
+
+These counters cover calls reported to the case session, including any child calls it recorded. Separate route extraction and proposal calls are outside that session. A provider may omit usage for some calls. An optimization scorecard covers its selected case records only. Use provider records for billing.
+
 ### Count extraction attempts across retries
 
 Read `verification_extra_calls` in each scorecard to count how often the verifier invoked route extraction, including failed attempts. For example, a timeout followed by a successful extraction costs two attempts. The judged answer still has `verification.extra_calls = 1`. A failed run may have no judged answer.

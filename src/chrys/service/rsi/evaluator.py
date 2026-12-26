@@ -10,6 +10,7 @@ import json
 import logging
 import shutil
 import tempfile
+import typing
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -25,6 +26,9 @@ from chrys.service.rsi.judge_inputs import JudgeInputs
 from chrys.service.rsi.models import utcnow_iso
 from chrys.service.rsi.script_judge import JudgeResult, judge_case
 from chrys.service.rsi.workdir_seed import materialize_workdir
+
+if typing.TYPE_CHECKING:
+    from chrys.service.rsi.case_runner import SessionUsage
 
 EventSink = Callable[[EngineEvent], Awaitable[None]]
 
@@ -54,6 +58,42 @@ def _verification_attempts(first: CaseRunResult | None, run: CaseRunResult) -> t
     )
 
 
+def _session_evidence(attempts: tuple[SessionUsage | None, ...]) -> dict[str, Any]:
+    if not any(attempts):
+        return {}
+    return {"session_usage_attempts": [dataclasses.asdict(item) if item is not None else None for item in attempts]}
+
+
+def _session_totals(records: tuple[CaseEvalRecord, ...]) -> dict[str, dict[str, int | None]]:
+    """Sum each observed attempt once, including attempts replaced by a retry."""
+    observed = cache_reports = 0
+    inputs = outputs = total = cached = 0
+    for record in records:
+        for usage in record.session_usage_attempts:
+            if usage is None:
+                continue
+            observed += 1
+            inputs += usage.input_tokens
+            outputs += usage.output_tokens
+            total += usage.total_tokens
+            if usage.cache_hit_tokens is not None:
+                cache_reports += 1
+                cached += usage.cache_hit_tokens
+    if not observed:
+        return {}
+    return {
+        "session_usage": {
+            "observed_attempts": observed,
+            "missing_attempts": sum(r.attempts for r in records) - observed,
+            "cache_reported_attempts": cache_reports,
+            "input_tokens": inputs,
+            "output_tokens": outputs,
+            "total_tokens": total,
+            "cache_hit_tokens": cached if cache_reports else None,
+        }
+    }
+
+
 @dataclass(slots=True, frozen=True)
 class CaseEvalRecord:
     """One case's run + judge result."""
@@ -73,6 +113,7 @@ class CaseEvalRecord:
 
     verification: Verification | None = None
     verification_attempts: tuple[_VerificationAttempt | None, ...] = ()
+    session_usage_attempts: tuple[SessionUsage | None, ...] = ()
 
     @property
     def errored(self) -> bool:
@@ -90,6 +131,7 @@ class CaseEvalRecord:
             "error": self.error,
             "workdir": self.workdir,
             "session_id": self.session_id,
+            **_session_evidence(self.session_usage_attempts),
             **(
                 {
                     "verification_attempts": [
@@ -141,6 +183,7 @@ class EvalSuiteResult:
             "score": self.score,
             "solved_threshold": 1.0,
             **({"verification_extra_calls": sum(calls)} if calls else {}),
+            **_session_totals(self.records),
             "cases": [
                 {
                     "case_id": record.case_id,
@@ -305,8 +348,12 @@ class ScriptBasedEvaluator:
             record = _settle(case, run, inputs=inputs, guard_inputs=guard_inputs, first=first)
         finally:
             kept = _keep_case_folder(scratch, keep_in, case.case_id)
+        usage = (run.session_usage,) if first is None else (first.session_usage, run.session_usage)
         return run, dataclasses.replace(
-            record, workdir=str(kept), verification_attempts=_verification_attempts(first, run)
+            record,
+            workdir=str(kept),
+            verification_attempts=_verification_attempts(first, run),
+            session_usage_attempts=usage,
         )
 
     async def _run_case(self, case: RsiCase, workdir: Path, *, dataset_dir: Path) -> CaseRunResult:
@@ -470,7 +517,7 @@ def _write_artifacts(result: EvalSuiteResult, dataset: RsiDataset) -> None:
     card = result.to_scorecard()
     # A baseline or failed-only verification run can carry evidence
     # without a final verifier decision. A zero call count is still evidence.
-    evidence = "reference_execution_sha256" in card or "verification_extra_calls" in card
+    evidence = not {"reference_execution_sha256", "verification_extra_calls", "session_usage"}.isdisjoint(card)
     if evidence or any(r.verification for r in result.records):
         cases = json.dumps([c.raw for c in dataset.cases], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
         card["dataset_sha256"] = hashlib.sha256(cases.encode("utf-8")).hexdigest()
