@@ -259,6 +259,14 @@ icode rsi delete rsi-<id>
 
 评测结果写入输出目录下的 `eval-<id>/scorecard.json` 与 `cases.jsonl`。
 
+### 核对重试消耗
+
+每份评分表中的 `verification_extra_calls` 统计核验器调用路线提取的总次数，包含失败的尝试。例如，第一次超时、第二次成功，合计为 2，最终送评答案的 `verification.extra_calls` 仍为 1。连续失败时可能没有送评答案。
+
+`cases.jsonl` 中的 `verification_attempts` 按尝试顺序记录策略、求解器、原因和额外调用次数。某次尝试没有核验轨迹时，对应位置为 `null`。纯本地核验记录 0 次。用例或整套评测完全没有核验轨迹时省略对应字段。旧版文件也没有这些字段，缺失时无法确定总次数。
+
+这个计数不包含草稿生成、客户端内部重试或令牌费用。客户端初始化失败时，请求也可能没有到达服务商。实际收费以服务商账单为准。`compete` 会交叉核对已有计数，仍然排除发生过重试的用例。
+
 ## 用留出集比较候选配置
 
 本分支的 `playground/rsi/general-zh/` 提供六道示例题和独立的对比脚本。固定模型、评测集与判分规则，分别评测原版和候选版。将两份评分表传给 `python3 playground/rsi/general-zh/compare.py BASE/scorecard.json NEW/scorecard.json`。候选版默认需新增至少一道通过的题，同时没有单题退步，也没有增加重试总数。如果计划做四轮优化，可加 `--snapshot 候选目录 --epochs 4`，逐轮收紧允许的编辑数量。工具只提出复核建议。适用范围见该目录的 README。

@@ -259,6 +259,14 @@ icode rsi delete rsi-<id>
 
 Evaluation artifacts are written to `eval-<id>/scorecard.json` and `cases.jsonl` under the output directory.
 
+### Count extraction attempts across retries
+
+Read `verification_extra_calls` in each scorecard to count how often the verifier invoked route extraction, including failed attempts. For example, a timeout followed by a successful extraction costs two attempts. The judged answer still has `verification.extra_calls = 1`. A failed run may have no judged answer.
+
+In `cases.jsonl`, `verification_attempts` lists each attempt's policy, solver, reason and extra calls in order. A `null` entry means that attempt produced no verification trace. Local verification records zero extra calls. Rows and suites without any trace omit the corresponding field. Older files also omit it, so a missing total is unknown.
+
+This count excludes draft generation, client-internal retries and token charges. Client setup can fail before a request reaches the provider. Use provider records for billing. `compete` cross-checks these counts when present and still excludes retried cases.
+
 ## Compare candidates on held-out cases
 
 In this fork, `playground/rsi/general-zh/` includes six sample cases and a standalone comparison script. Use the same frozen dataset and model for both profiles. Pass the resulting scorecards to `python3 playground/rsi/general-zh/compare.py BASE/scorecard.json NEW/scorecard.json`. A candidate qualifies for review only if it solves at least one more case, loses none and stays within the retry budget. To limit edits in later rounds, add `--snapshot CANDIDATE_DIR --epochs 4` for a four-round run. See the README in that directory for limitations. This check never installs a profile.

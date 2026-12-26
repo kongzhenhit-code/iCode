@@ -32,6 +32,29 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True, frozen=True)
+class _VerificationAttempt:
+    """Cost evidence only. Never retain a discarded draft or extracted inputs here."""
+
+    policy: str
+    solver: str
+    reason: str
+    extra_calls: int
+
+
+def _verification_attempts(first: CaseRunResult | None, run: CaseRunResult) -> tuple[_VerificationAttempt | None, ...]:
+    runs = (run,) if first is None else (first, run)
+    if not any(item.verification for item in runs):
+        return ()
+    # A missing trace occupies its slot when the other attempt reached verification.
+    return tuple(
+        _VerificationAttempt(trace.policy, trace.solver, trace.reason, trace.extra_calls)
+        if (trace := item.verification) is not None
+        else None
+        for item in runs
+    )
+
+
+@dataclass(slots=True, frozen=True)
 class CaseEvalRecord:
     """One case's run + judge result."""
 
@@ -49,6 +72,7 @@ class CaseEvalRecord:
     """Why the first attempt failed, when the case ran a second time."""
 
     verification: Verification | None = None
+    verification_attempts: tuple[_VerificationAttempt | None, ...] = ()
 
     @property
     def errored(self) -> bool:
@@ -66,6 +90,15 @@ class CaseEvalRecord:
             "error": self.error,
             "workdir": self.workdir,
             "session_id": self.session_id,
+            **(
+                {
+                    "verification_attempts": [
+                        dataclasses.asdict(item) if item else None for item in self.verification_attempts
+                    ]
+                }
+                if self.verification_attempts
+                else {}
+            ),
             "prompt": self.prompt,
             "attempts": self.attempts,
             "first_error": self.first_error,
@@ -98,6 +131,7 @@ class EvalSuiteResult:
         return sum(1 for record in self.records if record.errored)
 
     def to_scorecard(self) -> dict[str, Any]:
+        calls = [item.extra_calls for record in self.records for item in record.verification_attempts if item]
         return {
             "run_id": self.run_id,
             "dataset_id": self.dataset_id,
@@ -106,6 +140,7 @@ class EvalSuiteResult:
             "total": self.total_count,
             "score": self.score,
             "solved_threshold": 1.0,
+            **({"verification_extra_calls": sum(calls)} if calls else {}),
             "cases": [
                 {
                     "case_id": record.case_id,
@@ -270,7 +305,9 @@ class ScriptBasedEvaluator:
             record = _settle(case, run, inputs=inputs, guard_inputs=guard_inputs, first=first)
         finally:
             kept = _keep_case_folder(scratch, keep_in, case.case_id)
-        return run, dataclasses.replace(record, workdir=str(kept))
+        return run, dataclasses.replace(
+            record, workdir=str(kept), verification_attempts=_verification_attempts(first, run)
+        )
 
     async def _run_case(self, case: RsiCase, workdir: Path, *, dataset_dir: Path) -> CaseRunResult:
         try:
@@ -431,7 +468,7 @@ def _write_artifacts(result: EvalSuiteResult, dataset: RsiDataset) -> None:
     lines = [json.dumps(record.to_dict(), ensure_ascii=True) for record in result.records]
     atomic_write_text(result.cases_path, "\n".join(lines) + ("\n" if lines else ""))
     card = result.to_scorecard()
-    if any(r.verification for r in result.records):
+    if any(r.verification or r.verification_attempts for r in result.records):
         cases = json.dumps([c.raw for c in dataset.cases], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
         card["dataset_sha256"] = hashlib.sha256(cases.encode("utf-8")).hexdigest()
         card["cases_sha256"] = hashlib.sha256(result.cases_path.read_bytes()).hexdigest()
