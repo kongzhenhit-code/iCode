@@ -325,6 +325,36 @@ def _reject_fraction(_: str) -> None:
     raise ValueError("Expected an integer in the protocol object")
 
 
+def _ledger_table(data: dict[str, Any]) -> dict[str, Any]:
+    """Reorder validated columns and their cells together, retaining every original token."""
+    columns = sorted(data["columns"])
+    rows = []
+    for row in data["rows"]:
+        fields = dict(zip(data["columns"], row.split(), strict=True))
+        rows.append([fields[column] for column in columns])
+    return {**data, "columns": columns, "rows": sorted(rows)}
+
+
+def _unordered_table(data: dict[str, Any], size: int) -> dict[str, Any] | None:
+    """Canonicalize only the outer records whose protocol defines an independent ordering."""
+    from chrys.service.rsi import ledger_check, operations_check, selection_check
+
+    schema = data["schema"]
+    if schema == "selection_v1" and size <= 16_384:
+        selection_check.parse_selection(data)
+        return {**data, "items": sorted(data["items"])}
+    if size > 32_768:
+        return None
+    if schema == "ledger_v1":
+        ledger_check.validate_ledger_table(data)
+        return _ledger_table(data)
+    if schema not in ("stock_v1", "queue_v1"):
+        return None
+    operations_check.validate_operation_table(data)
+    # Match the parsers' whitespace tokenization. Preserve token order, case and repeated rows.
+    return {**data, "rows": sorted(row.split() for row in data["rows"])}
+
+
 def _prompt_keys(dataset: RsiDataset) -> set[tuple[str, str]]:
     """Keep the text check and also recognize reserialized protocol objects."""
     keys = set()
@@ -338,9 +368,10 @@ def _prompt_keys(dataset: RsiDataset) -> set[tuple[str, str]]:
             )
             if isinstance(data, dict) and isinstance(data.get("schema"), str):
                 keys.add(("protocol", json.dumps(data, sort_keys=True, ensure_ascii=True)))
+                if table := _unordered_table(data, len(case.prompt)):
+                    keys.add(("table", json.dumps(table, sort_keys=True, ensure_ascii=True)))
         except ValueError, RsiBadRequest, RecursionError:
-            # Free text, ambiguous objects and unsupported numbers still
-            # participate in the original normalized text check.
+            # An unsupported table keeps the original text and any parsed object key.
             continue
     return keys
 

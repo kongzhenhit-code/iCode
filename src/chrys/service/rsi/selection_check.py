@@ -78,7 +78,8 @@ def _bit(code: str) -> int:
     return 1 << (ord(code) - ord("A"))
 
 
-def _validate(data: object) -> _Problem:
+def parse_selection(data: object) -> _Problem:
+    """Validate the protocol and its constraints without enumerating choices."""
     if not isinstance(data, dict) or data.get("schema") != "selection_v1" or not data.keys() <= _SCHEMA_KEYS:
         raise ValueError("unsupported selection protocol")
     capacity = tuple(_integer(n) for n in _array(data.get("capacity"), 1, _MAX_RESOURCES))
@@ -275,7 +276,7 @@ def solve_selection(prompt: str, draft: str) -> tuple[str, str]:
         raw = json.loads(prompt, object_pairs_hook=_unique) if prompt.lstrip().startswith("{") else _prose(prompt)
     except RecursionError as exc:
         raise ValueError("excessive nesting") from exc
-    p = _validate(raw)
+    p = parse_selection(raw)
     best = None
     answer = ""
     for size in range(p.count[0], p.count[1] + 1):

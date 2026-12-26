@@ -45,6 +45,10 @@ def _protocol(prompt: str, schema: str) -> tuple[dict[str, str], list[str]]:
         obj = json.loads(prompt, object_pairs_hook=_unique)
     except RecursionError as exc:
         raise ValueError("Excessive nesting") from exc
+    return _protocol_fields(obj, schema)
+
+
+def _protocol_fields(obj: object, schema: str) -> tuple[dict[str, str], list[str]]:
     if not isinstance(obj, dict) or obj.get("schema") != schema:
         raise ValueError("Unknown table protocol")
     rows = _strings(obj.get("rows"), 366)
@@ -67,6 +71,10 @@ def _protocol(prompt: str, schema: str) -> tuple[dict[str, str], list[str]]:
     if set(obj) != {"schema", "year", "weekdays", "windows", "report", "rows"}:
         raise ValueError("Invalid queue fields")
     a, b = _pair(obj["report"])
+    return {**_queue_calendar_fields(obj), "rank": "小", "one": a, "two": b}, rows
+
+
+def _queue_calendar_fields(obj: dict[str, object]) -> dict[str, str]:
     year, weekdays = obj["year"], obj["weekdays"]
     if type(year) is not int or not 1000 <= year <= 9999:
         raise ValueError("Invalid calendar year")
@@ -84,10 +92,7 @@ def _protocol(prompt: str, schema: str) -> tuple[dict[str, str], list[str]]:
         "first": _WEEKDAYS[weekdays[0] - 1],
         "last": _WEEKDAYS[weekdays[1] - 1],
         "windows": "和".join(w.replace("-", "至") for w in windows),
-        "rank": "小",
-        "one": a,
-        "two": b,
-    }, rows
+    }
 
 
 def _parse_clauses(header: str, grammar: tuple[str, ...]) -> dict[str, str]:
@@ -163,14 +168,27 @@ def _quantity(s: str) -> int:
     return int(s)
 
 
-def _stock_rows(rows: list[str], days: int) -> dict[int, tuple[list[str], int, int]]:
+def _receipt(entry: str, day: int, seen: set[str]) -> tuple[str, int, int]:
+    match = _BATCH.fullmatch(entry)
+    if not match:
+        raise ValueError("Invalid receipt")
+    name, due, amount = match.groups()
+    if name in seen or int(due) < day or not int(amount) or len(seen) >= 512:
+        raise ValueError("Duplicate, invalid or excessive batches")
+    seen.add(name)
+    return name, int(due), int(amount)
+
+
+def _stock_rows(rows: list[str], days: int) -> dict[int, tuple[list[tuple[str, int, int]], int, int]]:
     result = {}
+    seen: set[str] = set()
     for row in rows:
         day, *incoming, left, right = row.split()
         d = _quantity(day)
         if not incoming or d in result or not 1 <= d <= days:
             raise ValueError("Invalid inventory day")
-        result[d] = ([] if incoming == ["-"] else incoming, _quantity(left), _quantity(right))
+        receipts = [] if incoming == ["-"] else [_receipt(entry, d, seen) for entry in incoming]
+        result[d] = (receipts, _quantity(left), _quantity(right))
     if len(result) != days:
         raise ValueError("Missing daily record")
     return result
@@ -195,14 +213,8 @@ def solve_stock(prompt: str, draft: str) -> tuple[str, str]:
         for batch in list(stock):
             if expiry[batch] < day:
                 waste += stock.pop(batch)
-        for entry in items:
-            match = _BATCH.fullmatch(entry)
-            if not match:
-                raise ValueError("Invalid receipt")
-            name, due, amount = match.groups()
-            if name in expiry or int(due) < day or not int(amount) or len(expiry) >= 512:
-                raise ValueError("Duplicate, invalid or excessive batches")
-            stock[name], expiry[name] = int(amount), int(due)
+        for name, due, amount in items:
+            stock[name], expiry[name] = amount, due
         # Stable sorting preserves the specified batch tie-break within each expiry.
         batches = sorted(stock, reverse=spec["tie"] == "大")
         batches.sort(key=expiry.__getitem__)
@@ -294,7 +306,7 @@ def _stamp(absolute: int) -> str:
     return f"{day.month:02}-{day.day:02} {minute // 60:02}:{minute % 60:02}"
 
 
-def _schedule(spec: dict[str, str], rows: list[str]) -> dict[str, str]:
+def _orders(spec: dict[str, str], rows: list[str]) -> tuple[_Calendar, dict[str, tuple[int, int]], dict[str, int]]:
     calendar = _calendar(spec)
     priority: dict[str, tuple[int, int]] = {}
     remaining: dict[str, int] = {}
@@ -311,6 +323,23 @@ def _schedule(spec: dict[str, str], rows: list[str]) -> dict[str, str]:
     if spec["one"] not in remaining or spec["two"] not in remaining or sum(remaining.values()) > 250_000:
         raise ValueError("Missing requested orders or excessive work")
 
+    return calendar, priority, remaining
+
+
+def validate_operation_table(data: dict[str, object]) -> None:
+    """Check the explicit day or priority/arrival keys without simulating the table."""
+    schema = data.get("schema")
+    if not isinstance(schema, str) or schema not in ("stock_v1", "queue_v1"):
+        raise ValueError("Unknown operating table")
+    spec, rows = _protocol_fields(data, schema)
+    if schema == "stock_v1":
+        _stock_rows(rows, len(rows))
+    else:
+        _orders(spec, rows)
+
+
+def _schedule(spec: dict[str, str], rows: list[str]) -> dict[str, str]:
+    calendar, priority, remaining = _orders(spec, rows)
     # Integer local minutes. Reconsider priority at arrivals, shift ends and completions.
     now = min(t for _, t in priority.values())
     done: dict[str, str] = {}

@@ -17,6 +17,7 @@ from chrys.service.rsi.dataset import RsiCase, load_dataset
 from chrys.service.rsi.errors import RsiBadRequest
 from chrys.service.rsi.evaluator import ScriptBasedEvaluator
 from chrys.service.rsi.verified import VerifiedRunner
+from tests.service.rsi.test_ledger_check import _data as _ledger
 from tests.service.rsi.test_operations_check import _QUEUE, _STOCK
 from tests.service.rsi.test_route_check import _SOURCE, _YX, _spec
 
@@ -509,12 +510,11 @@ def test_same_protocol_object_is_not_an_independent_holdout(tmp_path, monkeypatc
         compete(dev, cards, holdout_dataset=reserve, holdout_runs=runs)
 
 
-@pytest.mark.parametrize("change", ["order", "value", "literal", "duplicate_key", "prose"])
+@pytest.mark.parametrize("change", ["value", "literal", "duplicate_key", "prose"])
 def test_structural_check_preserves_distinct_inputs(tmp_path, monkeypatch, change):
     record = {"schema": "stock_v1", "customers": ["A", "B"], "rows": ["1 K:1:10 3 4", "2 - 4 3"]}
     original = json.dumps(record)
     copies = {
-        "order": json.dumps({**record, "rows": list(reversed(record["rows"]))}, sort_keys=True),
         "value": json.dumps({**record, "customers": ["B", "A"]}, sort_keys=True),
         "literal": json.dumps(record, sort_keys=True).replace("K:", "k:"),
         "duplicate_key": original.replace("{", '{"rows":[],'),
@@ -525,3 +525,119 @@ def test_structural_check_preserves_distinct_inputs(tmp_path, monkeypatch, chang
     dev, cards = _runs(tmp_path)
     reserve, runs = _runs(tmp_path, holdout=True)
     assert "holdout" in compete(dev, cards, holdout_dataset=reserve, holdout_runs=runs)
+
+
+_STOCK_TABLE = {"schema": "stock_v1", "customers": ["A", "B"], "rows": ["1 K:3:30 3 4", "2 - 4 3"]}
+_QUEUE_TABLE = {
+    "schema": "queue_v1",
+    "year": 2028,
+    "weekdays": [1, 5],
+    "windows": ["08:00-12:00"],
+    "report": ["X", "Y"],
+    "rows": ["Y 01-03 08:20 1 10", "X 01-03 08:10 2 30"],
+}
+_SELECTION = {
+    "schema": "selection_v1",
+    "capacity": [3, 5],
+    "items": [["W", 2, 1, 10], ["X", 1, 2, 10]],
+    "count": [1, 1],
+    "tie_break": [0, 1],
+}
+
+
+def _compare_tables(tmp_path, monkeypatch, record, other):
+    monkeypatch.setitem(_PROMPTS, "x", json.dumps(record))
+    monkeypatch.setitem(_RESERVE, "x", json.dumps(other, sort_keys=True))
+    dev, cards = _runs(tmp_path)
+    reserve, runs = _runs(tmp_path, holdout=True)
+    return compete(dev, cards, holdout_dataset=reserve, holdout_runs=runs)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        _STOCK_TABLE,
+        {**_STOCK_TABLE, "rows": ["1 K:1:10 3 4", "2 - 4 3"]},
+        _QUEUE_TABLE,
+        _ledger(),
+        _SELECTION,
+    ],
+)
+def test_unordered_records_are_not_a_fresh_holdout(tmp_path, monkeypatch, record):
+    field = "items" if "items" in record else "rows"
+    reordered = {**record, field: record[field][::-1]}
+    with pytest.raises(RsiBadRequest, match="Overlapping holdout prompts"):
+        _compare_tables(tmp_path, monkeypatch, record, reordered)
+
+
+@pytest.mark.parametrize("record", [_STOCK_TABLE, _QUEUE_TABLE, _ledger()])
+def test_row_token_spacing_follows_protocol_split(tmp_path, monkeypatch, record):
+    rows = [row.replace(" ", "\t\u3000") for row in record["rows"]]
+    with pytest.raises(RsiBadRequest, match="Overlapping holdout prompts"):
+        _compare_tables(tmp_path, monkeypatch, record, {**record, "rows": rows})
+
+
+@pytest.mark.parametrize(
+    ("record", "field"),
+    [
+        (_STOCK_TABLE, "customers"),
+        (_QUEUE_TABLE, "report"),
+        (_ledger(), "customer_order"),
+        (_ledger(), "actions"),
+        (_SELECTION, "tie_break"),
+        (_SELECTION, "capacity"),
+        ({**_STOCK_TABLE, "schema": "unrecognized"}, "rows"),
+        ({**_STOCK_TABLE, "sort": "chronological"}, "rows"),
+        ({**_STOCK_TABLE, "rows": ["1 K:3:30 3 4", "2 - 4\u200b3"]}, "rows"),
+        ({**_QUEUE_TABLE, "rows": ["Y 01-03 08:20 1 10", "X 01-03 08:20 1 30"]}, "rows"),
+        ({**_SELECTION, "items": [["X", True, 2, 10], ["Y", 1, 2, 10]]}, "items"),
+        ({"schema": "route_v1", "matrix": [[0, 2], [1, 0]]}, "matrix"),
+    ],
+)
+def test_ordered_fields_and_unknown_shapes_keep_array_order(tmp_path, monkeypatch, record, field):
+    other = {**record, field: record[field][::-1]}
+    assert "holdout" in _compare_tables(tmp_path, monkeypatch, record, other)
+
+
+def test_duplicate_ledger_row_count_is_preserved(tmp_path, monkeypatch):
+    record = _ledger()
+    rows = record["rows"]
+    assert isinstance(rows, list)
+    unique = list(dict.fromkeys(rows))
+    assert len(unique) < len(rows)
+    assert "holdout" in _compare_tables(tmp_path, monkeypatch, record, {**record, "rows": unique})
+
+
+def test_conflicting_ledger_versions_are_not_an_unordered_table(tmp_path, monkeypatch):
+    record = _ledger()
+    rows = record["rows"]
+    assert isinstance(rows, list)
+    rows.append("81 add ref red amy posted 9")
+    assert "holdout" in _compare_tables(tmp_path, monkeypatch, record, {**record, "rows": rows[::-1]})
+
+
+def test_selection_dependency_direction_is_preserved(tmp_path, monkeypatch):
+    record = {**_SELECTION, "requires": [["W", "X"]]}
+    other = {**_SELECTION, "requires": [["X", "W"]]}
+    assert "holdout" in _compare_tables(tmp_path, monkeypatch, record, other)
+
+
+@pytest.mark.parametrize("change", ["aligned", "header_only", "values_only"])
+def test_ledger_column_names_stay_bound_to_cells(tmp_path, monkeypatch, change):
+    record = _ledger()
+    columns = record["columns"]
+    rows = record["rows"]
+    assert isinstance(columns, list) and isinstance(rows, list)
+    # Both amount and version contain valid integers. Swapping only one side changes the task.
+    assert columns[0] == "amount" and columns[-1] == "version"
+    order = [6, 1, 2, 3, 4, 5, 0]
+    other = dict(record)
+    if change != "values_only":
+        other["columns"] = [columns[i] for i in order]
+    if change != "header_only":
+        other["rows"] = ["\t".join(values[i] for i in order) for values in map(str.split, reversed(rows))]
+    if change == "aligned":
+        with pytest.raises(RsiBadRequest, match="Overlapping holdout prompts"):
+            _compare_tables(tmp_path, monkeypatch, record, other)
+    else:
+        assert "holdout" in _compare_tables(tmp_path, monkeypatch, record, other)
