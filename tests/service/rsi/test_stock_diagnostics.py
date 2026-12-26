@@ -89,6 +89,10 @@ def _change(card: Path, *, version: object, reason: str) -> None:
     row = json.loads(details.read_bytes())
     trace = row["verification"]
     trace["reason"] = reason
+    # Keep duplicate evidence consistent so these cases exercise the solver's
+    # version-specific reason check even when attempt metadata is recorded.
+    if "verification_attempts" in row:
+        row["verification_attempts"][0]["reason"] = reason
     if version == "absent":
         trace.pop("stock_reason_version", None)
     else:
