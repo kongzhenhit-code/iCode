@@ -80,7 +80,8 @@ def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
     spec = trace.get("spec")
     context = "business_context_version" in trace
     if "verifier_revision" in trace:
-        _match(trace, verifier_revision=VERIFIER_REVISION)
+        revision = trace["verifier_revision"]
+        _require(type(revision) is int and revision in (1, VERIFIER_REVISION), "Invalid verifier_revision")
         if trace["solver"] in ("stock", "queue", "ledger"):
             _require(context, "Missing business context for this verifier revision")
     if context:
@@ -92,6 +93,8 @@ def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
         _match(trace, solver="ledger", ledger_instruction_version=ledger_check.LEDGER_INSTRUCTION_VERSION)
     if len(prompt) <= 32_768 and len(draft) <= 16_384 and draft.strip():
         for name, solve in OPERATIONS:
+            if name == "parallel" and trace.get("verifier_revision", 0) < 2:
+                continue
             try:
                 # Unmarked artifacts must not gain a correction from a more permissive grammar.
                 if name == "ledger":

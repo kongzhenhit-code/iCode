@@ -98,7 +98,7 @@ Use `--verified` with live `eval` or `optimize --agent`. The agent drafts an ans
 | Option | Coverage |
 |---|---|
 | No option | Keep the live answer |
-| `--verified operations` | Expiring inventory, preemptive job queues, versioned ledgers and resource selection |
+| `--verified operations` | Expiring inventory, preemptive queues, parallel shifts, versioned ledgers and resource selection |
 | `--verified routes` | Single-day, single-vehicle routing with time windows and costs for up to eight stops |
 | `--verified all` or `--verified` | Both groups |
 
@@ -108,7 +108,17 @@ For example, the Chinese rate `等待每分钟 2 元` must match a waiting charg
 
 Verified scorecards and each decision record the same `verifier_revision`, even for unsupported requests. This identifies the declared verification rules independently of the answer or the model. A plain direct run has no such revision.
 
-Some Chinese business headings are accepted when the full operating rules and table still match. For example, a supply period must agree with the inventory days and both buyers. The customer list does not specify shipping priority. A dispatch description must identify a single worker. A ledger heading can describe a closing occasion but cannot add a date filter or change the grouping. Unsupported descriptions keep the draft. Offline replay uses the grammar recorded at evaluation time, so an older unsupported case stays unsupported.
+For a single-day schedule, use the complete `parallel_v1` object as the prompt. This example returns `1|0|4|4|2`. Station 1 finishes job 7 exactly at its deadline. Job 4 still needs two minutes at closing.
+
+```json
+{"schema":"parallel_v1","stations":2,"windows":["09:00-09:05","09:30-09:32"],"rows":["7 09:00 0 5 09:05","4 09:01 2 8 09:32"]}
+```
+
+Each row gives numeric ID, arrival, numeric priority, minutes of work and deadline. Use 24-hour `HH:MM` times, distinct unpadded IDs, 1–8 identical stations and up to 12 ordered, non-overlapping work intervals. The input limit is 32,768 characters. At each working minute, idle stations take jobs in station order, choosing the smallest priority, arrival and ID in that order. Jobs pause in place during breaks. A completion at a window end still counts. Work in progress is never preempted.
+
+Read the pipe-separated fields as per-station counts, overdue IDs, unfinished IDs and total outstanding minutes. Both lists are numeric ascending, comma-separated, with `-` for empty. A finished job is late only after its deadline. An unfinished job is late if due by close. The verifier also recognizes the fixed [Chinese table contract](../../../zh-Hans/guides/running/rsi.md). Unknown instructions keep the draft. Revision 2 adds this check. Replay of earlier records skips it.
+
+Some Chinese business headings are accepted when the full operating rules and table still match. For example, a supply period must agree with the inventory days and both buyers. The customer list does not specify shipping priority. The preemptive queue requires one worker. A ledger heading can describe a closing occasion but cannot add a date filter or change the grouping. Unsupported descriptions keep the draft. Offline replay uses the grammar recorded at evaluation time, so an older unsupported case stays unsupported.
 
 For Chinese ledgers, specify the last segment separately if needed. Use `总净额只写数字` for a bare number or `总净额写成“合计:数值”` for a labelled total. Use half-width delimiters in the template. Repeated or ambiguous total formats leave the draft unchanged. The solver accepts both `不回退到旧版` and `不回退到旧版本` for rejecting a superseded record. New ledger decisions carry `ledger_instruction_version` so replay can use the earlier rules for older records.
 

@@ -14,6 +14,8 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import date
 
+from chrys.service.rsi.parallel_schedule import Job, Result, schedule
+
 _NUMBER = r"[0-9]{1,9}"
 _CLOCK = r"[0-9]{2}:[0-9]{2}"
 _WEEKDAYS = "一二三四五六日"
@@ -398,3 +400,94 @@ def legacy_operation(name: str, prompt: str, draft: str) -> tuple[str, str]:
     if name == "queue":
         return _solve_queue(prompt, draft, legacy=True)
     raise ValueError("No legacy operating grammar for this solver")
+
+
+# The table contract is intentionally separate from the preemptive queue.
+# All rule groups must be present exactly once. Never infer a missing tie-break.
+_PARALLEL = (
+    rf"(?:单日排班|当日调度),(?P<stations>[1-8])个同速工位,工作时段:(?P<windows>{_CLOCK}-{_CLOCK}(?:,{_CLOCK}-{_CLOCK}){{0,11}})",
+    r"(?:没有积压|期初无积压),每工位每分钟处理一分钟工作量,休息时暂停,复工原位继续",
+    r"工单不拆分、不抢占",
+    r"每分钟先登记完成,再接收新单",
+    r"只在工作时段立即派单,空闲工位按编号升序,等待工单按优先级、到达时间、编号依次升序",
+    r"时段左闭右开,结束时登记完成",
+    r"休息时也接单",
+    r"完成晚于期限才算逾期,收工仍未完成且已到期也算逾期",
+    r"剩余工时按所有未完成工单剩余分钟求和",
+    r"只输出一行,按工位编号依次写各自完成数,再写逾期编号列表、未完成编号列表、剩余工时,用半角竖线分隔各项",
+    r"编号列表升序,半角逗号分隔,空列表写-",
+    r"不加空格",
+    r"编号到达时间优先级工时分钟期限",
+)
+_UNSIGNED = r"(?:0|[1-9][0-9]{0,8})"
+
+
+def _parallel_input(prompt: str) -> tuple[int, list[str], list[str]]:
+    if prompt.lstrip().startswith("{"):
+        data = json.loads(prompt, object_pairs_hook=_unique)
+        if (
+            not isinstance(data, dict)
+            or data.get("schema") != "parallel_v1"
+            or data.keys() != {"schema", "stations", "windows", "rows"}
+            or type(data["stations"]) is not int
+        ):
+            raise ValueError("Invalid parallel schedule specification")
+        return data["stations"], _strings(data["windows"], 12), _strings(data["rows"], 4096)
+
+    lines = [line.strip() for line in prompt.splitlines() if line.strip()]
+    for i, line in enumerate(lines[:21]):
+        if re.match(r"[0-9]+\s", line):
+            raw = " ".join(lines[:i])
+            if len(raw) > 2048 or re.search(r"\d\s+\d", raw):
+                break
+            header = "".join(raw.split())
+            # NFKC is useful for punctuation, but the requested empty-list
+            # literal and the digits of the schedule must not be rewritten.
+            if unicodedata.normalize("NFKC", header) != header.translate(str.maketrans("\uff0c\uff1a\uff1b", ",:;")):
+                break
+            spec = _parse_clauses(header, _PARALLEL)
+            return int(spec["stations"]), spec["windows"].split(","), lines[i:]
+    raise ValueError("Missing parallel schedule table")
+
+
+def _job(row: str) -> Job:
+    number, arrival, priority, duration, due = row.split()
+    if not all(re.fullmatch(_UNSIGNED, item) for item in (number, priority, duration)):
+        raise ValueError("Expected unsigned integers without padding")
+    return Job(int(number), _minute(arrival), int(priority), int(duration), _minute(due))
+
+
+def _job_numbers(numbers: tuple[int, ...]) -> str:
+    return ",".join(map(str, numbers)) or "-"
+
+
+def _dispatch_report(result: Result, draft: str) -> tuple[str, str]:
+    output = (
+        *map(str, result.completed),
+        _job_numbers(result.late),
+        _job_numbers(result.unfinished),
+        str(result.remaining),
+    )
+    answer = "|".join(output)
+    parts = draft.split("|")
+    if len(parts) != len(output) or any(char.isspace() for char in draft):
+        return answer, "format"
+    if parts[:-3] != list(output[:-3]):
+        return answer, "station_totals"
+    for index, reason in ((-3, "late_jobs"), (-2, "unfinished_jobs"), (-1, "remaining_work")):
+        if parts[index] != output[index]:
+            return answer, reason
+    return answer, "verified"
+
+
+def solve_parallel(prompt: str, draft: str) -> tuple[str, str]:
+    """Report closed, overdue and unfinished work across a shared daily calendar."""
+    if len(prompt) > 32_768 or len(draft) > 16_384:
+        raise ValueError("Schedule input too large")
+    stations, windows, rows = _parallel_input(prompt)
+    shifts: list[tuple[int, int]] = []
+    for window in windows:
+        start, end = window.split("-")
+        shifts.append((_minute(start), _minute(end)))
+    result = schedule(stations, tuple(shifts), tuple(map(_job, rows)))
+    return _dispatch_report(result, draft)
