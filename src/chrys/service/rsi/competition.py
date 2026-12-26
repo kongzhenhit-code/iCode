@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from chrys.service.rsi import ledger_check, operations_check
+from chrys.service.rsi.case_runner import VERIFIER_REVISION
 from chrys.service.rsi.dataset import RsiCase, RsiDataset, parse_dataset
 from chrys.service.rsi.errors import RsiBadRequest, RsiDatasetInvalid
 from chrys.service.rsi.route_check import solve_route, validate_route_source
@@ -78,6 +79,10 @@ def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
     """Verify dispatch and the original decision without seeing the expected answer."""
     spec = trace.get("spec")
     context = "business_context_version" in trace
+    if "verifier_revision" in trace:
+        _match(trace, verifier_revision=VERIFIER_REVISION)
+        if trace["solver"] in ("stock", "queue", "ledger"):
+            _require(context, "Missing business context for this verifier revision")
     if context:
         _require(trace["solver"] in ("stock", "queue", "ledger"), "Unexpected business context version")
         _match(trace, business_context_version=BUSINESS_CONTEXT_VERSION)
@@ -90,8 +95,13 @@ def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
             try:
                 # Unmarked artifacts must not gain a correction from a more permissive grammar.
                 if name == "ledger":
-                    answer, reason = ledger_check.solve_ledger(prompt, draft, legacy=legacy_ledger, context=context)
-                elif not context and name in ("stock", "queue"):
+                    answer, reason = ledger_check.solve_ledger(
+                        prompt,
+                        draft,
+                        legacy=legacy_ledger and "verifier_revision" not in trace,
+                        context=context or "verifier_revision" in trace,
+                    )
+                elif not context and "verifier_revision" not in trace and name in ("stock", "queue"):
                     answer, reason = operations_check.legacy_operation(name, prompt, draft)
                 else:
                     answer, reason = solve(prompt, draft)

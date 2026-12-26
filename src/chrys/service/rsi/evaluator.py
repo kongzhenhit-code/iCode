@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from chrys.foundation.platform.files import atomic_write_text
-from chrys.service.rsi.case_runner import CaseRunner, CaseRunResult, Verification, case_sessions_dir
+from chrys.service.rsi.case_runner import VERIFIER_REVISION, CaseRunner, CaseRunResult, Verification, case_sessions_dir
 from chrys.service.rsi.dataset import RsiCase, RsiDataset
 from chrys.service.rsi.engine_events import EngineEvent
 from chrys.service.rsi.errors import RsiBadRequest
@@ -102,6 +102,7 @@ class EvalSuiteResult:
             "run_id": self.run_id,
             "dataset_id": self.dataset_id,
             "passed": self.passed_count,
+            **({"verifier_revision": VERIFIER_REVISION} if any(r.verification for r in self.records) else {}),
             "errored": self.errored_count,
             "total": self.total_count,
             "score": self.score,

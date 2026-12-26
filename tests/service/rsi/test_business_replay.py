@@ -39,7 +39,9 @@ async def test_context_is_required_to_replay_new_headings(solver, plain, expande
     assert _recompute(expanded, "draft", record) == answer
 
     previous = asdict(old_style)
-    del previous["business_context_version"]
+    with pytest.raises(RsiBadRequest):
+        _recompute(expanded, "draft", dict(previous, verifier_revision=True))
+    del previous["business_context_version"], previous["verifier_revision"]
     assert _recompute(plain, "draft", previous) == expected
     with pytest.raises(RsiBadRequest):
         _recompute(expanded, "draft", previous)
@@ -49,5 +51,7 @@ async def test_context_is_required_to_replay_new_headings(solver, plain, expande
 
     unsupported = {"policy": "all", "solver": "none", "reason": "unsupported", "extra_calls": 0}
     assert _recompute(expanded, "draft", unsupported) == "draft"
+    with pytest.raises(RsiBadRequest):
+        _recompute(expanded, "draft", dict(unsupported, verifier_revision=1))
     with pytest.raises(RsiBadRequest):
         _recompute(expanded, "draft", dict(unsupported, business_context_version=1))

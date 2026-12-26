@@ -96,5 +96,5 @@ async def test_legacy_unsupported_and_new_decision_are_both_replayable() -> None
             _recompute(prompt, "draft", trace)
     answer, decision = await runner.choose(_SHORT, "draft", 10)
     original = dataclasses.asdict(decision)
-    del original["ledger_instruction_version"], original["business_context_version"]
+    del original["ledger_instruction_version"], original["business_context_version"], original["verifier_revision"]
     assert _recompute(_SHORT, "draft", original) == answer == _PLAIN
