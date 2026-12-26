@@ -101,6 +101,7 @@ def test_ceiling_is_distinct_from_failure_to_fix(compare_cli, capsys):
         "verification",
         "reference",
         "stale_cost",
+        "revision_in_baseline",
         "unbound",
         "retry",
         "length",
@@ -128,6 +129,8 @@ def test_reject_incomparable_evidence_even_after_rehash(change, compare_cli, cap
         rows[0]["verification_attempts"] = []
     elif change == "reference":
         rows[0]["baseline_for"] = "operations"
+    elif change == "revision_in_baseline":
+        card["verifier_revision"] = 1
     elif change == "stale_cost":
         card["verification_extra_calls"] = 1
     elif change == "unbound":

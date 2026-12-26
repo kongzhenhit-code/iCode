@@ -71,6 +71,13 @@ def _execution(record: dict[str, Any]) -> str | None:
     return digest
 
 
+def _revision(record: dict[str, Any]) -> int | None:
+    if "verifier_revision" not in record:
+        return None
+    _match(record, verifier_revision=1)
+    return 1
+
+
 @dataclass(slots=True)
 class _Batch:
     """All rounds, including an optional holdout, share one execution context."""
@@ -79,13 +86,52 @@ class _Batch:
     runs: set[str] = field(default_factory=set)
     sessions: set[str] = field(default_factory=set)
     execution: str | None = None
+    revision: int | None = None
+    legacy_markers: dict[str, bool] = field(default_factory=dict)
+    legacy_dispatch: dict[str, str] = field(default_factory=dict)
 
     def claim_round(self, card: dict[str, Any], *, bound: bool) -> None:
         digest = _execution(card)
         _require(digest is None or bound, "execution_sha256 requires dataset and case digests")
         _require(not self.runs or digest == self.execution, "Inconsistent execution_sha256 across runs")
+        revision = _revision(card)
+        _require(not self.runs or revision == self.revision, "Inconsistent verifier_revision across runs")
+        self.revision = revision
         _claim(card["run_id"], self.runs)
         self.execution = digest
+
+    def check_trace(self, case: RsiCase, trace: dict[str, Any]) -> None:
+        _require(_revision(trace) == self.revision, "Inconsistent verifier_revision in case evidence")
+        if self.revision is not None:
+            return
+
+        # Historical records only identify a grammar when the solver accepted
+        # the request. Blank and oversized drafts bypass dispatch entirely.
+        draft = trace["draft"]
+        if len(case.prompt) > 32_768 or not draft.strip() or len(draft) > 16_384:
+            return
+        solver = trace["solver"]
+        previous = self.legacy_dispatch.setdefault(case.prompt, solver)
+        _require(previous == solver, "Inconsistent legacy verifier dispatch for the same prompt")
+        if solver in ("stock", "queue", "ledger"):
+            self.note_marker("business_context_version", "business_context_version" in trace)
+            if solver == "ledger":
+                self.note_marker("ledger_instruction_version", "ledger_instruction_version" in trace)
+        elif solver == "none":
+            # An older grammar may have declined an otherwise valid prompt.
+            # Check only recognition. Never substitute a newly computed answer.
+            for name, solve in OPERATIONS:
+                if name not in ("stock", "queue", "ledger"):
+                    continue
+                try:
+                    solve(case.prompt, draft)
+                except ValueError, OverflowError, RecursionError:
+                    continue
+                self.note_marker("business_context_version", False)
+                break
+
+    def note_marker(self, name: str, present: bool) -> None:
+        _require(self.legacy_markers.setdefault(name, present) == present, f"Inconsistent legacy {name}")
 
 
 def _index(rows: list[dict[str, Any]], expected: set[str]) -> dict[str, dict[str, Any]]:
@@ -219,6 +265,7 @@ def _round(dataset: RsiDataset, digest: str, path: Path, batch: _Batch) -> tuple
         _match(row["verification"], policy=batch.verified)
         _require(_execution(row["verification"]) == batch.execution, "Inconsistent execution_sha256 in verification")
         replayed[case.case_id] = _replay(case, row, summaries[case.case_id])
+        batch.check_trace(case, row["verification"])
     passed = sum(item.passed[batch.verified] for item in replayed.values())
     _match(card, passed=passed, score=passed / dataset.sample_count)
     _check_verification_costs(card, rows)
@@ -289,6 +336,7 @@ def _load(
                 prompts.isdisjoint(_normalize(case.prompt) for case in dataset.cases), "Overlapping holdout prompts"
             )
         for case in dataset.cases:
+            _require(case.workdir is None, "Cannot compare workdir inputs without a content digest")
             allowed = not case.script and case.raw["evaluation"]["expect"].keys() <= _TEXT_CHECKS
             _require(allowed, "Competition supports only declarative response checks")
         digest = _dataset_digest(dataset)
@@ -349,6 +397,8 @@ def compete(
     }
     if batch.execution is not None:
         result["execution_sha256"] = batch.execution
+    if batch.revision is not None:
+        result["verifier_revision"] = batch.revision
     if verified != "all":
         result["verified"] = verified
     if budget is not None:
@@ -383,7 +433,13 @@ def _baseline(dataset: RsiDataset, digest: str, path: Path, batch: _Batch) -> di
     card, rows, summaries, bound = _records(dataset, digest, path)
     _require(bound, "Direct comparisons require digest-bound baseline runs")
     _claim(card["run_id"], batch.runs)
-    verified_fields = {"verification", "verification_attempts", "verification_extra_calls", "execution_sha256"}
+    verified_fields = {
+        "verifier_revision",
+        "verification",
+        "verification_attempts",
+        "verification_extra_calls",
+        "execution_sha256",
+    }
     for record in (card, *rows.values()):
         _require(verified_fields.isdisjoint(record), "Mixed baseline and verified evidence")
         _match(record, baseline_for=batch.verified, reference_execution_sha256=batch.execution)
@@ -472,6 +528,7 @@ def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: l
         "dataset_id": dataset.dataset_id,
         "policy": policy,
         "execution_sha256": batch.execution,
+        **({"verifier_revision": batch.revision} if batch.revision is not None else {}),
         "rounds": len(runs),
         "cases_per_round": dataset.sample_count,
         "baseline": _totals(baseline),

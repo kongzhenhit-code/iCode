@@ -124,6 +124,10 @@ done
 icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.json --json
 ```
 
+Use one verifier revision across every verified round, including the holdout. If present, `verifier_revision` must agree on the scorecards and every case, even if no answer was changed. Historical runs with no revision may be replayed together unless the observed solver dispatch or grammar markers conflict. These checks cannot prove the identity of an unversioned verifier. Independent direct answers carry no verifier revision.
+
+Both `compete` and `compare` reject tasks with `workdir` seeds. A dataset digest covers the declared path, not the contents that the agent actually saw. Ordinary evaluation still supports these tasks.
+
 By default, `compete` needs at least two complete `--verified all` runs. Keep each scorecard beside its original `cases.jsonl`, which contains prompts, model drafts, solver decisions and possibly route inputs. Keep private records local. Only declarative text checks are supported. Scripts, file checks, repeated sessions and retries are rejected.
 
 The command scores four fixed policies on shared drafts and chooses one for the full dataset. A winner must beat direct answers in every round without reducing any case's pass count. Rank by worst round gain, total gain, fewer extra calls, then simpler coverage. If no policy qualifies, the result is `direct`. Inspect `diagnostics` for corrections, introduced errors and remaining failures by reason. Legacy results have `evidence_bound=false` and cannot be mixed with digest-bound runs. Keep different models and profiles separate. Run the recommended policy again on independent held-out examples before adoption. No profile is installed automatically.
