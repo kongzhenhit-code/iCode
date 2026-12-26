@@ -112,6 +112,12 @@ icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m <model>
 
 任务目录会按策略保存独立的最优配置。用相同的 `--verified` 选项运行 `install` 才能取出该策略的候选。导出的 YAML 只含助手配置，以后仍需在 RSI 命令中显式启用核验。普通对话不受影响。
 
+#### 库存错误归因
+
+库存核验在 `verification.reason` 中报告首个可观察到的差异。先检查是否重复列出批次（`stock_duplicate_batch`），再检查报废、发货和期末库存的总量是否与入库量相符（`stock_conservation`）。若总量相符，依次区分报废量或客户发货量分配错误（`stock_allocation`）、期末库存批号或数量错误（`stock_batches`）和仅批次顺序错误（`stock_batch_order`）。上例若答成 `0|2|5|K:3`，总数仍是 10 件，但两名客户的发货量写反了。
+
+新库存记录带有 `stock_reason_version: 2`。重放时按记录的版本检查归因。旧记录保留原来的粗分类 `stock_conservation`。更正答案和判分规则保持不变。
+
 #### 用同一批原答比较策略
 
 使用可信的纯文本开发集。在 Bash 中把每轮结果写入独立的仓库外目录。评测有未通过题时可能返回 1，仍会生成完整计分卡。不要选择性删除失败轮次。

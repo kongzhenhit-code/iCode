@@ -14,6 +14,7 @@ from typing import Any
 
 from chrys.service.rsi.dataset import RsiCase, RsiDataset, parse_dataset
 from chrys.service.rsi.errors import RsiBadRequest, RsiDatasetInvalid
+from chrys.service.rsi.operations_check import STOCK_REASON_VERSION
 from chrys.service.rsi.route_check import solve_route, validate_route_source
 from chrys.service.rsi.script_judge import response_findings
 from chrys.service.rsi.verified import OPERATIONS, route_candidate
@@ -75,6 +76,8 @@ def _match(data: dict[str, Any], **fields: Any) -> None:
 
 def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
     """Verify dispatch and the original decision without seeing the expected answer."""
+    if "stock_reason_version" in trace:
+        _match(trace, solver="stock", stock_reason_version=STOCK_REASON_VERSION)
     spec = trace.get("spec")
     if len(prompt) <= 32_768 and len(draft) <= 16_384 and draft.strip():
         for name, solve in OPERATIONS:
@@ -82,6 +85,9 @@ def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
                 answer, reason = solve(prompt, draft)
             except ValueError, OverflowError, RecursionError:
                 continue
+            if name == "stock" and "stock_reason_version" not in trace and reason not in ("format", "verified"):
+                # Older solvers assigned one code to every well-formed non-matching draft.
+                reason = "stock_conservation"
             _match(trace, solver=name, reason=reason, extra_calls=0)
             _require(spec is None, "Unexpected route specification")
             return answer if reason != "verified" else draft

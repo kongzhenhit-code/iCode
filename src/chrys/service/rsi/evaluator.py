@@ -23,6 +23,7 @@ from chrys.service.rsi.engine_events import EngineEvent
 from chrys.service.rsi.errors import RsiBadRequest
 from chrys.service.rsi.judge_inputs import JudgeInputs
 from chrys.service.rsi.models import utcnow_iso
+from chrys.service.rsi.operations_check import STOCK_REASON_VERSION
 from chrys.service.rsi.script_judge import JudgeResult, judge_case
 from chrys.service.rsi.workdir_seed import materialize_workdir
 
@@ -56,6 +57,9 @@ class CaseEvalRecord:
         return self.error is not None
 
     def to_dict(self) -> dict[str, Any]:
+        verification = dataclasses.asdict(self.verification) if self.verification else None
+        if verification and verification["solver"] == "stock":
+            verification["stock_reason_version"] = STOCK_REASON_VERSION
         return {
             "case_id": self.case_id,
             "passed": self.passed,
@@ -69,7 +73,7 @@ class CaseEvalRecord:
             "prompt": self.prompt,
             "attempts": self.attempts,
             "first_error": self.first_error,
-            **({"verification": dataclasses.asdict(self.verification)} if self.verification else {}),
+            **({"verification": verification} if verification else {}),
         }
 
 
