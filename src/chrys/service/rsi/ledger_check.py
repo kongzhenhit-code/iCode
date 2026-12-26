@@ -135,13 +135,15 @@ def _chinese(prompt: str) -> dict[str, object]:
         end -= 1
     if not end or end == len(lines) or end > 32:
         raise ValueError("Expected instructions followed by a table")
-    header = unicodedata.normalize("NFKC", "".join(lines[:end]))
+    header = "".join(lines[:end])
     if len(header) > 3072:
         raise ValueError("Instruction block too large")
     parsed: dict[str, str] = {}
     seen = []
     columns = []
-    for part in re.split(r"[。,;]", header.rstrip("。;")):
+    halfwidth = False
+    for raw in re.split(r"[。,;\uff0c\uff1b]", header.rstrip("。;\uff1b")):
+        part = unicodedata.normalize("NFKC", raw)
         column_match = re.fullmatch(r'(?:每行字段为|每行是|列:|表头:)(?:“([^”]+)”|"([^"]+)"|(.+))', part.strip())
         if column_match and not columns:
             fields = next(s for s in column_match.groups() if s)
@@ -149,10 +151,18 @@ def _chinese(prompt: str) -> dict[str, object]:
             continue
         clause = "".join(part.split())
         if re.fullmatch(_NOTES, clause):
+            halfwidth |= clause in ("标点为半角", "标点均为半角")
             continue
         for key, rule in _RULES.items():
             if key not in seen and (matched := re.fullmatch(rule, clause)):
                 parsed.update(matched.groupdict(default=""))
+                if key == "template":
+                    # Normalizing prose must not rewrite literal delimiters
+                    # or remove spaces requested inside the quoted output.
+                    literal = re.search(r'[“"]([^”"]+)[”"]\s*$', raw)
+                    if not literal or any(c.isspace() for c in literal[1]):
+                        raise ValueError("Unsupported literal template")
+                    parsed["group_template"] = literal[1]
                 seen.append(key)
                 break
         else:
@@ -162,7 +172,8 @@ def _chinese(prompt: str) -> dict[str, object]:
     k = _count(parsed["k"])
     if parsed["sum_k"] and _count(parsed["sum_k"]) != k:
         raise ValueError("Top K differs from the score definition")
-    group, join = _group_template(parsed["group_template"], k)
+    template = parsed["group_template"]
+    group, join = _group_template(unicodedata.normalize("NFKC", template) if halfwidth else template, k)
     sep = {"竖线": "|", "分号": ";", "逗号": ","}.get(parsed["sep"], parsed["sep"])
     return {
         "schema": "ledger_v1",

@@ -170,7 +170,9 @@ def _prose(prompt: str) -> dict[str, object]:
     # Parse all clauses, including the requested report layout. Unknown
     # restrictions must never degrade to a less constrained optimization.
     for rule in re.split(r"[。,:;]", header.rstrip("。")):
-        if re.fullmatch(r"选择一组[\u4e00-\u9fff]{1,10}", rule):
+        # Only a plain noun phrase is decorative. A free-form heading can
+        # itself specify a count, exclusion or other eligibility condition.
+        if re.fullmatch(r"选择一组(?:候选|投资|研发|采购|展会)?(?:项目|方案|展品|物品|商品|任务|产品|设备)", rule):
             once("heading")
         elif re.fullmatch(r"每(?:件|个项目|项)(?:最多|至多)选一次", rule):
             once("binary")

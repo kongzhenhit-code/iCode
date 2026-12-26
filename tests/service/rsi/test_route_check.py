@@ -4,9 +4,13 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
+from chrys.service.rsi.case_runner import StubCaseRunner
 from chrys.service.rsi.route_check import solve_route, validate_route_source
+from chrys.service.rsi.verified import VerifiedRunner
 
 
 def _spec(**overrides: object) -> dict[str, object]:
@@ -158,6 +162,47 @@ def test_source_matching_cross_checks_primary_facts() -> None:
     assert not validate_route_source(_SOURCE, _spec(fields=swapped))
     assert not validate_route_source(_SOURCE, {})
     assert not validate_route_source("no source tables", _spec())
+
+
+@pytest.mark.parametrize("space", [" ", "\t", "\u00a0", "\u3000"])
+def test_spaced_charges_must_all_be_grounded(space: str) -> None:
+    prompt = _SOURCE.replace("每分钟", "每分钟 ").replace("另付", "另付 ").replace("元", space + "元")
+    assert validate_route_source(prompt, _spec())
+    for omitted in ({"drive": 0}, {"wait": 0}, {"tolls": []}):
+        assert not validate_route_source(prompt, _spec(**omitted))
+    assert not validate_route_source(prompt + f"另有基本费12{space}元。", _spec())
+
+
+@pytest.mark.parametrize("fee", ["十二元", "3.5 元", "2 块", "8 角", "\uffe512", "人民币 20", "6 CNY", "2元5角", "2"])
+def test_unsupported_waiting_charge_is_not_free(fee: str) -> None:
+    prompt = _SOURCE.replace("等待每分钟2元", "等待每分钟 " + fee)
+    assert not validate_route_source(prompt, _spec(wait=0))
+    assert not validate_route_source(prompt, _spec())
+
+
+async def test_missing_wait_rate_cannot_overwrite_the_cheaper_route() -> None:
+    prompt = _SOURCE.replace("发车高峰06:19至06:22 (不含06:22) 增加1分钟。", "")
+    prompt = prompt.replace("2 0 5", "2 0 4").replace("等待每分钟2元", "等待每分钟 2 元")
+    spec = _spec(peak=None, matrix=[[0, 3, 6], [2, 0, 4], [4, 4, 0]])
+    # YX costs 12*3 + 1*2 + 7 = 45. XY costs 11*3 + 3*2 + 7 = 46.
+    # Omitting the waiting charge reverses the ranking and underquotes XY at 40.
+    draft = "顺序=YX|开工=06:17,06:23|回库=06:28|总费=45"
+    wrong = "顺序=XY|开工=06:16,06:23|回库=06:29|总费=40"
+    omitted = {**spec, "wait": 0}
+    assert solve_route(omitted, draft) == (wrong, "suboptimal")
+
+    async def extract(_: str) -> str:
+        return json.dumps(omitted)
+
+    async def correct(_: str) -> str:
+        return json.dumps(spec)
+
+    incomplete = VerifiedRunner(StubCaseRunner(), extract, policy="routes", timeout=5)
+    text, trace = await incomplete.choose(prompt, draft, 5)
+    assert (text, trace.winner, trace.reason) == (draft, "direct", "ungrounded")
+    grounded = VerifiedRunner(StubCaseRunner(), correct, policy="routes", timeout=5)
+    text, trace = await grounded.choose(prompt, wrong, 5)
+    assert (text, trace.winner, trace.reason) == (draft, "computed", "suboptimal")
 
 
 @pytest.mark.parametrize(

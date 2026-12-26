@@ -88,6 +88,20 @@ X 5 18"""
             solve_selection(extra + prompt, "")
 
 
+def test_selection_heading_cannot_hide_a_limit() -> None:
+    rules = """容量为3工时。每项最多选一次。代号、工时、收益如下。
+最大化总收益, 同收益优先总工时最少者, 仍同则选升序拼接后字典序最小者。
+只输出“代号串|总工时|总收益”。按字母升序。
+A 1 1
+B 1 2
+C 1 3"""
+    assert solve_selection("选择一组项目。" + rules, "ABC|3|6")[1] == "verified"
+    assert solve_selection("选择一组展会展品。至多选二项。" + rules, "BC|2|5")[1] == "verified"
+    for heading in ("选择一组至多两项的项目。", "选择一组恰好二项的项目。", "选择一组彼此互斥的项目。"):
+        with pytest.raises(ValueError, match="unsupported selection clause"):
+            solve_selection(heading + rules, "BC|2|5")
+
+
 def test_multiple_dimensions_and_bonus_clauses() -> None:
     prompt = """每行依次为“代号 工时 面积 基础分”。每项最多选一次。恰好选二项。
 总工时不超过7, 总面积不超过5。P、Q中恰好选一个。P与S互斥。选Q须选T。

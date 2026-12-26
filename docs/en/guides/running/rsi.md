@@ -104,6 +104,8 @@ Use `--verified` with live `eval` or `optimize --agent`. The agent drafts an ans
 
 Only recognized tables and rules are supported. A route can cost one more request to the subject model to extract structured inputs from the task. The verifier checks the stop table, matrix, timing, costs and formatting against the prompt before enumerating routes and ranking feasible options. Unsupported cases and failed extractions preserve the draft. An extraction outage cannot promote a candidate in verified optimization. The draft and checks share the attempt budget.
 
+For example, the Chinese rate `等待每分钟 2 元` must match a waiting charge of two yuan per minute. If extraction omits it, the original answer stands. An unrecognized selection limit in a heading or an unsupported literal ledger layout also keeps the draft.
+
 Local solvers also accept structured JSON. This example receives ten units and ships seven. The answer `0|5|2|K:3` gives the expired quantity, the two shipment totals and closing stock.
 
 ```json
