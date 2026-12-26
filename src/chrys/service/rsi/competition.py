@@ -50,6 +50,24 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return data
 
 
+def _replay_rules(trace: dict[str, Any]) -> tuple[bool, bool]:
+    """Validate revision markers before deciding which historical rules can apply."""
+    context = "business_context_version" in trace
+    if "verifier_revision" in trace:
+        revision = trace["verifier_revision"]
+        _require(type(revision) is int and revision in (1, 2, 3, VERIFIER_REVISION), "Invalid verifier_revision")
+        if trace["solver"] in ("stock", "queue", "ledger"):
+            _require(context, "Missing business context for this verifier revision")
+    if context:
+        _require(trace["solver"] in ("stock", "queue", "ledger"), "Unexpected business context version")
+        _match(trace, business_context_version=BUSINESS_CONTEXT_VERSION)
+    legacy_ledger = "ledger_instruction_version" not in trace
+    _require(not (context and trace["solver"] == "ledger" and legacy_ledger), "Missing ledger instruction version")
+    if not legacy_ledger:
+        _match(trace, solver="ledger", ledger_instruction_version=ledger_check.LEDGER_INSTRUCTION_VERSION)
+    return context, legacy_ledger
+
+
 def _read(text: str) -> dict[str, Any]:
     data = json.loads(text, object_pairs_hook=_unique)
     _require(isinstance(data, dict), "Expected a JSON object")
@@ -78,19 +96,7 @@ def _match(data: dict[str, Any], **fields: Any) -> None:
 def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
     """Verify dispatch and the original decision without seeing the expected answer."""
     spec = trace.get("spec")
-    context = "business_context_version" in trace
-    if "verifier_revision" in trace:
-        revision = trace["verifier_revision"]
-        _require(type(revision) is int and revision in (1, 2, VERIFIER_REVISION), "Invalid verifier_revision")
-        if trace["solver"] in ("stock", "queue", "ledger"):
-            _require(context, "Missing business context for this verifier revision")
-    if context:
-        _require(trace["solver"] in ("stock", "queue", "ledger"), "Unexpected business context version")
-        _match(trace, business_context_version=BUSINESS_CONTEXT_VERSION)
-    legacy_ledger = "ledger_instruction_version" not in trace
-    _require(not (context and trace["solver"] == "ledger" and legacy_ledger), "Missing ledger instruction version")
-    if not legacy_ledger:
-        _match(trace, solver="ledger", ledger_instruction_version=ledger_check.LEDGER_INSTRUCTION_VERSION)
+    context, legacy_ledger = _replay_rules(trace)
     if len(prompt) <= 32_768 and len(draft) <= 16_384 and draft.strip():
         for name, solve in OPERATIONS:
             if name == "parallel" and trace.get("verifier_revision", 0) < 2:
@@ -104,8 +110,8 @@ def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
                         legacy=legacy_ledger and "verifier_revision" not in trace,
                         context=context or "verifier_revision" in trace,
                     )
-                elif name == "parallel" and trace["verifier_revision"] == 2:
-                    answer, reason = operations_check.solve_parallel(prompt, draft, legacy=True)
+                elif name == "parallel":
+                    answer, reason = operations_check.solve_parallel(prompt, draft, revision=trace["verifier_revision"])
                 elif not context and "verifier_revision" not in trace and name in ("stock", "queue"):
                     answer, reason = operations_check.legacy_operation(name, prompt, draft)
                 else:

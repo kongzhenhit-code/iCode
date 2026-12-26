@@ -15,6 +15,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import date
 
+from chrys.service.rsi.case_runner import VERIFIER_REVISION
 from chrys.service.rsi.parallel_schedule import Job, Result, schedule
 
 _NUMBER = r"[0-9]{1,9}"
@@ -413,11 +414,18 @@ _PARALLEL = (
     r"只在工作时段立即派单,空闲工位按编号升序,等待工单按优先级、到达时间、编号依次升序",
     r"时段左闭右开,结束时登记完成",
     r"休息时也接单",
-    r"完成晚于期限才算逾期,收工仍未完成且已到期也算逾期",
     r"剩余工时按所有未完成工单剩余分钟求和",
     r"只输出一行,按工位编号依次写各自完成数,再写逾期编号列表、未完成编号列表、剩余工时,用半角竖线分隔各项",
     r"编号列表升序,半角逗号分隔,空列表写-",
     r"不加空格",
+)
+_DUE_ONLY = "完成晚于期限才算逾期,收工仍未完成且已到期也算逾期"
+_CLOSING = r"完成晚于期限才算逾期,收工仍未完成(?:且已到期也|(?P<all_late>的一律))算逾期"
+_LEVELS = r"优先级从高到低为(?P<levels>[一-鿿]{1,4}(?:、[一-鿿]{1,4}){1,7})"
+# Short clauses in a list must not silently become new priority levels.
+_RULE_WORD = re.compile(
+    r"先|后|序|抢|占|拆|插队|加塞|加班|暂停|休息|并行|顺延|忽略|取消|覆盖|逆转|跳过|反向|截止|延迟|逾期|期限|工位|工单|"
+    r"编号|完成|派单|接单|分钟|工时|到达|到期|工作|收工|按|允许|必须|禁止|一律|不|可|无效|例外|规则|合并|中断|算作|为准|从|到|则|越|均|超过|优于"
 )
 _JOB_COLUMNS = ("编号", "到达时间", "优先级", "工时分钟", "期限")
 _UNSIGNED = r"(?:0|[1-9][0-9]{0,8})"
@@ -441,6 +449,14 @@ def _job_cells(line: str, separator: str) -> list[str]:
     return cells
 
 
+def _table_body(lines: list[str], separator: str) -> list[str]:
+    if separator != "|":
+        return lines[1:]
+    if len(lines) < 2 or not all(re.fullmatch(":?-{3,}:?", v) for v in _job_cells(lines[1], separator)):
+        raise ValueError("Invalid Markdown alignment row")
+    return lines[2:]
+
+
 def _job_table(lines: list[str]) -> list[str]:
     """Bind every row to the same declared columns before validating the individual jobs."""
     separator = next((sep for sep in ("|", ",", "\t") if sep in lines[0]), " ")
@@ -448,54 +464,89 @@ def _job_table(lines: list[str]) -> list[str]:
     if set(header) != set(_JOB_COLUMNS):
         raise ValueError("Expected each schedule column exactly once")
     order = [header.index(name) for name in _JOB_COLUMNS]
-    start = 2 if separator == "|" else 1
-    if len(lines) <= start:
+    body = _table_body(lines, separator)
+    if not body:
         raise ValueError("Missing schedule rows")
-    if separator == "|" and not all(re.fullmatch(":?-{3,}:?", v) for v in _job_cells(lines[1], separator)):
-        raise ValueError("Invalid Markdown alignment row")
     rows = []
-    for line in lines[start:]:
+    for line in body:
         cells = _job_cells(line, separator)
         rows.append(" ".join(cells[index] for index in order))
     return rows
 
 
-def _parallel_input(prompt: str, *, legacy: bool) -> tuple[int, list[str], list[str]]:
-    if prompt.lstrip().startswith("{"):
-        data = json.loads(prompt, object_pairs_hook=_unique)
-        if (
-            not isinstance(data, dict)
-            or data.get("schema") != "parallel_v1"
-            or data.keys() != {"schema", "stations", "windows", "rows"}
-            or type(data["stations"]) is not int
-        ):
-            raise ValueError("Invalid parallel schedule specification")
-        return data["stations"], _strings(data["windows"], 12), _strings(data["rows"], 4096)
+@dataclass(frozen=True, slots=True)
+class _DispatchTable:
+    stations: int
+    windows: list[str]
+    rows: list[str]
+    levels: tuple[str, ...] = ()
+    unfinished_late: bool = False
 
+
+def _parallel_json(prompt: str) -> _DispatchTable:
+    data = json.loads(prompt, object_pairs_hook=_unique)
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != "parallel_v1"
+        or data.keys() != {"schema", "stations", "windows", "rows"}
+        or type(data["stations"]) is not int
+    ):
+        raise ValueError("Invalid parallel schedule specification")
+    return _DispatchTable(data["stations"], _strings(data["windows"], 12), _strings(data["rows"], 4096))
+
+
+def _dispatch_rules(raw: str, revision: int) -> dict[str, str]:
+    if len(raw) > 2048 or re.search(r"\d\s+\d", raw):
+        raise ValueError("Invalid schedule header")
+    header = "".join(raw.split())
+    # Never normalize the empty-list literal, schedule digits or priority labels.
+    if unicodedata.normalize("NFKC", header) != header.translate(str.maketrans("\uff0c\uff1a\uff1b", ",:;")):
+        raise ValueError("Unsupported schedule punctuation")
+    grammar: tuple[str, ...] = (*_PARALLEL, _CLOSING if revision >= 4 else _DUE_ONLY)
+    if revision == 2:
+        grammar += ("编号到达时间优先级工时分钟期限",)
+    if revision >= 4 and "优先级从高到低为" in header:
+        grammar += (_LEVELS,)
+    return _parse_clauses(header, grammar)
+
+
+def _priority_order(text: str, raw: str) -> tuple[str, ...]:
+    if not text:
+        return ()
+    levels = tuple(text.split("、"))
+    if len(set(levels)) != len(levels) or _RULE_WORD.search(text):
+        raise ValueError("Duplicate or ambiguous priority labels")
+    if text not in re.sub(r"\s*、\s*", "、", raw):
+        raise ValueError("Split priority label")
+    return levels
+
+
+def _parallel_input(prompt: str, revision: int) -> _DispatchTable:
+    if prompt.lstrip().startswith("{"):
+        return _parallel_json(prompt)
     # Preserve empty TSV cells. Revision 2 stripped all whitespace and found the first numeric row.
+    legacy = revision == 2
     trim = None if legacy else " "
     lines = [line.strip(trim) for line in prompt.splitlines() if line.strip(trim)]
-    grammar = (*_PARALLEL, "编号到达时间优先级工时分钟期限") if legacy else _PARALLEL
     for i, line in enumerate(lines[:21]):
         start = re.match(r"[0-9]+\s", line) if legacy else all(label in line for label in _JOB_COLUMNS)
         if not start:
             continue
         raw = " ".join(lines[:i])
-        if len(raw) > 2048 or re.search(r"\d\s+\d", raw):
-            break
-        header = "".join(raw.split())
-        # NFKC is useful for punctuation, but the requested empty-list
-        # literal and the digits of the schedule must not be rewritten.
-        if unicodedata.normalize("NFKC", header) != header.translate(str.maketrans("\uff0c\uff1a\uff1b", ",:;")):
-            break
-        spec = _parse_clauses(header, grammar)
+        spec = _dispatch_rules(raw, revision)
         rows = lines[i:] if legacy else _job_table(lines[i:])
-        return int(spec["stations"]), spec["windows"].split(","), rows
+        levels = _priority_order(spec.get("levels", ""), raw)
+        return _DispatchTable(
+            int(spec["stations"]), spec["windows"].split(","), rows, levels, bool(spec.get("all_late"))
+        )
     raise ValueError("Missing parallel schedule table")
 
 
-def _job(row: str) -> Job:
+def _job(row: str, levels: tuple[str, ...]) -> Job:
     number, arrival, priority, duration, due = row.split()
+    if levels:
+        # The first declared label has rank zero. tuple.index rejects every undeclared value.
+        priority = str(levels.index(priority))
     if not all(re.fullmatch(_UNSIGNED, item) for item in (number, priority, duration)):
         raise ValueError("Expected unsigned integers without padding")
     return Job(int(number), _minute(arrival), int(priority), int(duration), _minute(due))
@@ -524,14 +575,19 @@ def _dispatch_report(result: Result, draft: str) -> tuple[str, str]:
     return answer, "verified"
 
 
-def solve_parallel(prompt: str, draft: str, *, legacy: bool = False) -> tuple[str, str]:
+def solve_parallel(
+    prompt: str, draft: str, *, legacy: bool = False, revision: int = VERIFIER_REVISION
+) -> tuple[str, str]:
     """Report closed, overdue and unfinished work across a shared daily calendar."""
     if len(prompt) > 32_768 or len(draft) > 16_384:
         raise ValueError("Schedule input too large")
-    stations, windows, rows = _parallel_input(prompt, legacy=legacy)
+    if type(revision) is not int or not 2 <= revision <= VERIFIER_REVISION:
+        raise ValueError("Unsupported schedule revision")
+    table = _parallel_input(prompt, 2 if legacy else revision)
     shifts: list[tuple[int, int]] = []
-    for window in windows:
+    for window in table.windows:
         start, end = window.split("-")
         shifts.append((_minute(start), _minute(end)))
-    result = schedule(stations, tuple(shifts), tuple(map(_job, rows)))
+    jobs = tuple(_job(row, table.levels) for row in table.rows)
+    result = schedule(table.stations, tuple(shifts), jobs, unfinished_late=table.unfinished_late)
     return _dispatch_report(result, draft)

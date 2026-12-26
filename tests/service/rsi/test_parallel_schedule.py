@@ -26,6 +26,18 @@ def test_arrivals_during_a_break_at_reopening_and_at_cutoff() -> None:
     assert schedule(1, ((0, 3), (6, 9)), jobs) == Result((3,), (3, 4, 6), (3, 5, 6), 3)
 
 
+def test_closing_policy_changes_only_unfinished_jobs_due_after_closing() -> None:
+    jobs = (Job(1, 0, 0, 2, 2), Job(2, 0, 1, 4, 8), Job(3, 3, 0, 1, 3), Job(4, 3, 1, 2, 5))
+    assert schedule(1, ((0, 3),), jobs) == Result((1,), (3,), (2, 3, 4), 6)
+    assert schedule(1, ((0, 3),), jobs, unfinished_late=True) == Result((1,), (2, 3, 4), (2, 3, 4), 6)
+
+
+@pytest.mark.parametrize("policy", [0, 1, "false", None])
+def test_non_boolean_closing_policy(policy) -> None:
+    with pytest.raises(ValueError):
+        schedule(1, ((0, 3),), (), unfinished_late=policy)
+
+
 def test_work_spans_several_breaks_without_losing_the_station() -> None:
     jobs = (
         Job(1, 10, 3, 6, 31),

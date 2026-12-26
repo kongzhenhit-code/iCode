@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from heapq import heappop, heappush
 
@@ -68,48 +69,59 @@ def _index(jobs: tuple[Job, ...], cutoff: int) -> dict[int, Job]:
     return indexed
 
 
-def schedule(stations: int, shifts: tuple[tuple[int, int], ...], jobs: tuple[Job, ...]) -> Result:
-    """Dispatch without preemption during half-open shifts, pausing in place across breaks.
-
-    An arrival is eligible immediately. Ties use arrival time, then numeric job ID.
-    Free stations choose in index order. Jobs finished exactly at their deadline
-    are on time. At the last shift end, unfinished jobs are late only if already due.
-    """
-    if not _integer(stations, 1, 8):
-        raise ValueError("Expected between one and eight stations")
-    minutes = _work_minutes(shifts)
-    cutoff = minutes[-1] + 1
-    unfinished = _index(jobs, cutoff)
+def _assignments(stations: int, minutes: list[int], jobs: tuple[Job, ...]) -> Iterator[tuple[int, int, Job]]:
+    """Yield the station, first working slot and job. Deadlines never influence assignment."""
     pending = sorted(jobs, key=lambda job: job.arrived, reverse=True)
-    ready: list[tuple[int, int, int]] = []
+    ready: list[tuple[int, int, int, Job]] = []
     free = [0] * stations
-    completed = [0] * stations
-    late: list[int] = []
-    remaining = sum(job.duration for job in jobs)
-
     # Reserve consecutive *working* slots once per dispatch. A long job can
     # span many closed intervals without producing events beyond the 1440 slots.
     for slot, now in enumerate(minutes):
         while pending and pending[-1].arrived <= now:
             job = pending.pop()
-            heappush(ready, (job.priority, job.arrived, job.number))
+            heappush(ready, (job.priority, job.arrived, job.number, job))
         for station, available in enumerate(free):
             if not ready:
                 break
             if available > slot:
                 continue
-            _, _, number = heappop(ready)
-            job = unfinished[number]
-            end = slot + job.duration
-            free[station] = end
-            remaining -= min(job.duration, len(minutes) - slot)
-            if end <= len(minutes):
-                completed[station] += 1
-                del unfinished[number]
-                # A job using the final minute before a break finishes at the
-                # break's start, even when the station next opens hours later.
-                if minutes[end - 1] + 1 > job.due:
-                    late.append(number)
+            # Job numbers are unique, so the heap never has to compare Job instances.
+            _, _, _, job = heappop(ready)
+            free[station] = slot + job.duration
+            yield station, slot, job
 
-    late.extend(job.number for job in unfinished.values() if job.due <= cutoff)
+
+def schedule(
+    stations: int, shifts: tuple[tuple[int, int], ...], jobs: tuple[Job, ...], *, unfinished_late: bool = False
+) -> Result:
+    """Dispatch without preemption during half-open shifts, pausing in place across breaks.
+
+    An arrival is eligible immediately. Ties use arrival time, then numeric job ID.
+    Free stations choose in index order. Jobs finished exactly at their deadline
+    are on time. By default, only unfinished jobs due by closing are late. Set
+    ``unfinished_late`` to count every unfinished job as late instead.
+    """
+    if type(unfinished_late) is not bool:
+        raise ValueError("Expected a boolean unfinished-job policy")
+    if not _integer(stations, 1, 8):
+        raise ValueError("Expected between one and eight stations")
+    minutes = _work_minutes(shifts)
+    cutoff = minutes[-1] + 1
+    unfinished = _index(jobs, cutoff)
+    completed = [0] * stations
+    late: list[int] = []
+    remaining = sum(job.duration for job in jobs)
+
+    for station, slot, job in _assignments(stations, minutes, jobs):
+        end = slot + job.duration
+        remaining -= min(job.duration, len(minutes) - slot)
+        if end <= len(minutes):
+            completed[station] += 1
+            del unfinished[job.number]
+            # At a break the completion time is the start of the break,
+            # even if the station next opens hours later.
+            if minutes[end - 1] + 1 > job.due:
+                late.append(job.number)
+
+    late.extend(job.number for job in unfinished.values() if unfinished_late or job.due <= cutoff)
     return Result(tuple(completed), tuple(sorted(late)), tuple(sorted(unfinished)), remaining)

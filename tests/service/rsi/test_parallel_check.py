@@ -78,6 +78,8 @@ async def test_parallel_diagnosis(draft: str, reason: str):
         {"stations": True},
         {"stations": 9},
         {"preempt": True},
+        {"unfinished_late": True},
+        {"rows": ["1 11:00 加急 1 11:04"]},
         {"windows": ["08:00-12:15", "12:00-13:15"]},
         {"rows": ["2 09:00 1 8 10:03", "2 09:00 0 6 10:02"]},
         {"rows": ["2 09:00 1 0 10:00"]},
@@ -165,8 +167,9 @@ async def test_schedule_uses_declared_columns_only_from_revision_three(separator
         lines = [f"| {line} |" for line in lines]
     prompt = _RULES + "\r\n".join(lines)
     answer, trace = await choose(prompt, policy="all")
-    assert (answer, trace.solver, trace.verifier_revision, trace.extra_calls) == ("2|1|41|-|0", "parallel", 3, 0)
+    assert (answer, trace.solver, trace.verifier_revision, trace.extra_calls) == ("2|1|41|-|0", "parallel", 4, 0)
     assert _recompute(prompt, "draft", asdict(trace)) == answer
+    assert _recompute(prompt, "draft", dict(asdict(trace), verifier_revision=3)) == answer
     assert (await choose(prompt, answer))[1].reason == "verified"
     for revision in (1, 2):
         old = {
@@ -245,3 +248,74 @@ async def test_only_revision_two_collapses_misaligned_tsv_fields(old: str, new: 
     # Revision 2 collapsed whitespace in the header and rows. Replay its original decision.
     _, original = await choose(_DISPATCH)
     assert _recompute(prompt, "draft", dict(asdict(original), verifier_revision=2)) == "2|1|41|-|0"
+
+
+_LEVELS = "优先级从高到低为加急、常规。"
+_DUE_ONLY = "收工仍未完成且已到期也算逾期"
+_AT_CLOSE = "收工仍未完成的一律算逾期"
+_NAMED = (
+    _RULES.replace("2个同速工位", "1个同速工位")
+    + _LEVELS
+    + """
+优先级,工时分钟,期限,编号,到达时间
+常规,7,09:00,12,07:00
+加急,2,08:01,19,07:00
+加急,2,07:02,18,07:00"""
+)
+_NUMERIC = _NAMED.replace(_LEVELS, "").replace("加急", "2").replace("常规", "5")
+
+
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        (_NAMED, "2|-|12|6"),
+        (_NAMED.replace("加急、常规", "常规、加急"), "0|18,19|12,18,19|6"),
+        (_NAMED.replace("加急、常规", "甲、乙、加急、丙、常规、丁、戊、己"), "2|-|12|6"),
+        (_NAMED.replace(_DUE_ONLY, _AT_CLOSE), "2|12|12|6"),
+        (_NUMERIC.replace(_DUE_ONLY, _AT_CLOSE), "2|12|12|6"),
+        (_NAMED.replace(_DUE_ONLY, _AT_CLOSE).replace("08:01,19", "08:00,19"), "2|12,19|12|6"),
+    ],
+)
+async def test_explicit_dispatch_policies_require_revision_four(prompt: str, expected: str):
+    answer, trace = await choose(prompt, policy="all")
+    assert (answer, trace.solver, trace.extra_calls) == (expected, "parallel", 0)
+    assert (await choose(prompt, expected))[1].reason == "verified"
+    assert _recompute(prompt, "draft", asdict(trace)) == expected
+    for revision in (1, 2, 3):
+        old = {
+            "policy": "all",
+            "solver": "none",
+            "reason": "unsupported",
+            "extra_calls": 0,
+            "verifier_revision": revision,
+        }
+        assert _recompute(prompt, "draft", old) == "draft"
+        with pytest.raises(RsiBadRequest):
+            _recompute(prompt, "draft", dict(asdict(trace), verifier_revision=revision))
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (_LEVELS, ""),
+        (_LEVELS, _LEVELS * 2),
+        ("加急、常规", "加急"),
+        ("加急、常规", "加急、常规、加急"),
+        ("加急、常规", "加急、常规、甲、乙、丙、丁、戊、己、庚"),
+        ("加急、常规", "加急、常规、可抢占"),
+        ("加急、常规", "加急、常规、倒序"),
+        ("加急、常规", "加急、常规、截止"),
+        ("加急、常规", "加急、常规、延迟"),
+        ("加急、常规", "加急、常规、低优先"),
+        ("加急、常规", "加 急、常规"),
+        ("加急、常规", "加急、常规、"),
+        ("从高到低", "从低到高"),
+        ("常规,7", "普通,7"),
+        ("常规,7", "1,7"),
+        (_DUE_ONLY, _DUE_ONLY + "。" + _AT_CLOSE),
+        (_DUE_ONLY, "收工仍未完成的视情况算逾期"),
+    ],
+)
+async def test_unresolved_priority_and_conflicting_rules_keep_draft(old: str, new: str):
+    answer, trace = await choose(_NAMED.replace(old, new))
+    assert (answer, trace.solver, trace.extra_calls) == ("draft", "none", 0)
