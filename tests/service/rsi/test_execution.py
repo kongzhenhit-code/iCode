@@ -28,6 +28,72 @@ def _digest(model: ModelProfile = _MODEL, agent: AgentProfile = _AGENT, timeout:
     return execution_fingerprint(agent, model, policy="all", timeout=timeout, strict=True)
 
 
+def test_no_mcp_keeps_the_existing_execution_digest() -> None:
+    # Recorded before MCP visibility became part of the digest.
+    assert _digest() == "8d826b2bc78816202ab687ed6b357d3386e6fb047b9cd4ae36301af0b62d668a"
+
+
+def _mcp_digest(server: MCPServerConfig) -> str:
+    return _digest(agent=replace(_AGENT, tools=ToolsConfig(mcp=[server])))
+
+
+def test_mcp_visibility_changes_execution_identity() -> None:
+    server = MCPServerConfig(name="docs", transport="stdio", command="synthetic")
+    progressive = replace(server, use_progressive_disclosure=True)
+    settings = [
+        server,
+        replace(server, enabled=False),
+        replace(server, allowed_tools=[]),
+        replace(server, allowed_tools=["read"]),
+        replace(server, allowed_tools=["search"]),
+        replace(server, tool_name_prefix="manual"),
+        replace(server, load_prompts=False),
+        replace(server, expose_instructions=False),
+        progressive,
+        replace(progressive, always_load=["read"]),
+        replace(progressive, always_load=["search"]),
+    ]
+    assert len({_mcp_digest(config) for config in settings}) == len(settings)
+
+
+def test_mcp_result_limits_use_the_effective_token_budget() -> None:
+    from chrys.service.mcp.result_limits import DEFAULT_MCP_TOOL_RESULT_MAX_TOKENS
+
+    server = MCPServerConfig(name="docs", transport="stdio", command="synthetic")
+    default = _mcp_digest(server)
+    assert _mcp_digest(replace(server, max_tool_result_tokens=DEFAULT_MCP_TOOL_RESULT_MAX_TOKENS)) == default
+    unlimited = _mcp_digest(replace(server, max_tool_result_tokens=0))
+    small = _mcp_digest(replace(server, max_tool_result_tokens=100))
+    assert len({default, unlimited, small}) == 3
+
+
+def test_mcp_visibility_uses_tool_name_sets() -> None:
+    server = MCPServerConfig(
+        name="docs",
+        transport="stdio",
+        command="synthetic",
+        allowed_tools=["read", "search", "list"],
+        use_progressive_disclosure=True,
+        always_load=["read", "search"],
+    )
+    reordered = replace(server, allowed_tools=["list", "search", "read", "list"], always_load=["search", "read"])
+    assert _mcp_digest(reordered) == _mcp_digest(server)
+
+
+def test_mcp_process_and_file_settings_are_excluded() -> None:
+    server = MCPServerConfig(name="docs", transport="stdio", command="synthetic")
+    changed = replace(
+        server,
+        command="other",
+        args=["--config", "example.ini"],
+        cwd="workspace",
+        env={"API_KEY": "synthetic-only"},
+        read_paths=["docs"],
+        write_paths=["out"],
+    )
+    assert _mcp_digest(changed) == _mcp_digest(server)
+
+
 def test_settings_ignore_display_names_connection_and_private_data() -> None:
     tools = ToolsConfig(mcp=[MCPServerConfig(name="docs", transport="http", url="https://a.example")])
     subject = replace(_AGENT, tools=tools)

@@ -10,7 +10,7 @@ import math
 from dataclasses import asdict
 from typing import Any
 
-from chrys.service.profiles.agents.schema import AgentProfile
+from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.rsi.errors import RsiBadRequest
 
@@ -41,6 +41,25 @@ def _generation(options: dict[str, Any]) -> dict[str, Any]:
         if isinstance(nested, dict):
             result[key] = {k: nested[k] for k in fields if k in nested and isinstance(nested[k], str | int | float)}
     return result
+
+
+def _mcp_visibility(server: MCPServerConfig) -> dict[str, Any]:
+    from chrys.service.mcp.result_limits import resolve_mcp_result_cap
+
+    # Enumerate declarations only. Serializing a server would include connection and process settings.
+    allowed = server.allowed_tools
+    return {
+        "name": server.name,
+        "transport": server.transport,
+        "enabled": server.enabled,
+        "tool_name_prefix": server.tool_name_prefix,
+        "load_prompts": server.load_prompts,
+        "expose_instructions": server.expose_instructions,
+        "allowed_tools": None if allowed is None else sorted(set(allowed)),
+        "use_progressive_disclosure": server.use_progressive_disclosure,
+        "always_load": sorted(set(server.always_load)),
+        "result_token_cap": resolve_mcp_result_cap(server.max_tool_result_tokens),
+    }
 
 
 def execution_fingerprint(
@@ -77,7 +96,7 @@ def execution_fingerprint(
         "agent": {
             "instructions": subject.instructions,
             "builtins": subject.tools.builtins,
-            "mcp": [(server.name, server.transport) for server in subject.tools.mcp],
+            "mcp": [_mcp_visibility(server) for server in subject.tools.mcp],
             "extensions": subject.extensions,
             "skills": asdict(subject.skills),
             "sub_agents": asdict(subject.sub_agents),
