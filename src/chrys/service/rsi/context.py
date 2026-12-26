@@ -38,12 +38,12 @@ from chrys.service.rsi.projector import RsiProjector
 from chrys.service.rsi.provider import MockRsiProvider, RsiProvider
 from chrys.service.rsi.snapshot import (
     best_export_path,
-    dump_best_summary,
     export_profile_yaml,
     load_candidate,
     read_best_pointer,
 )
 from chrys.service.rsi.store import RsiTaskStore
+from chrys.service.rsi.verified import VerifiedRunner
 from chrys.service.rsi.workdir_seed import snapshot_seed_for_task
 from chrys.service.rsi.worker import PushCallback, RsiWorker
 
@@ -332,6 +332,7 @@ class RsiServiceContext:
         max_epochs: int | None = None,
         optimizer: MutationOptimizer | None = None,
         runner_factory=None,
+        verification_policy: str | None = None,
     ) -> OptimizeResult:
         """Gate profile/skills mutations on dataset score (Phase 3).
 
@@ -361,6 +362,9 @@ class RsiServiceContext:
 
         async def evaluate(candidate: AgentProfile, label: str, case_ids: Collection[str] | None) -> EvalSuiteResult:
             runner = runner_factory(candidate) if runner_factory is not None else ProfileAwareStubRunner(candidate)
+            actual_policy = runner.policy if isinstance(runner, VerifiedRunner) else None
+            if verification_policy != actual_policy:
+                raise RsiBadRequest("The evaluation runner does not match the verification policy")
             out = Path(task.run_dir) / "evaluations" / label
             return await self.evaluate_dataset(
                 dataset_path,
@@ -381,9 +385,11 @@ class RsiServiceContext:
                 events=events,
                 run_id=run_id,
                 kind=run_kind,
+                verification_policy=verification_policy,
             )
             task.config = {
                 **dict(task.config or {}),
+                "last_optimize_verification_policy": verification_policy,
                 "last_optimize_best_candidate": result.best_candidate_id,
                 "last_optimize_best_score": result.best_score,
                 "last_optimize_baseline_score": result.baseline_score,
@@ -444,6 +450,7 @@ class RsiServiceContext:
         user_agents_dir: Path | None = None,
         write_user: bool = False,
         candidate_id: str | None = None,
+        verification_policy: str | None = None,
         force: bool = False,
     ) -> dict[str, Any]:
         """Export the best gated candidate YAML (or an explicit *candidate_id*).
@@ -455,11 +462,13 @@ class RsiServiceContext:
         self.store.get(task_id)  # raise if missing
         if write_user and destination is not None:
             raise RsiBadRequest("pass only one of destination (--out) or --user/--user-dir")
+        if candidate_id and verification_policy is not None:
+            raise RsiBadRequest("Select either a verification policy or a candidate")
         if candidate_id:
             snap = load_candidate(self.store, task_id, candidate_id)
             pointer: dict[str, Any] = {"candidate_id": candidate_id}
         else:
-            pointer = read_best_pointer(self.store, task_id)
+            pointer = read_best_pointer(self.store, task_id, policy=verification_policy)
             snap = load_candidate(self.store, task_id, str(pointer["candidate_id"]))
         if write_user:
             if user_agents_dir is None:
@@ -480,22 +489,22 @@ class RsiServiceContext:
         elif destination is not None:
             dest = Path(destination)
         else:
-            dest = best_export_path(self.store, task_id, snap.profile.name)
+            dest = best_export_path(self.store, task_id, snap.profile.name, policy=verification_policy)
         # Task export/ default may rewrite the same path; other targets need --force.
         overwrite = bool(force) or (not write_user and destination is None)
         if not write_user:
             written = export_profile_yaml(snap.profile_path, dest, overwrite=overwrite)
-        summary = (
-            dump_best_summary(self.store, task_id)
-            if not candidate_id
-            else {
-                "task_id": task_id,
-                "candidate_id": snap.candidate_id,
-                "profile_name": snap.profile.name,
-                "score": None,
-                "mutations": [m.to_dict() for m in snap.mutations],
-            }
-        )
+        summary: dict[str, Any] = {
+            "task_id": task_id,
+            "candidate_id": snap.candidate_id,
+            "profile_name": snap.profile.name,
+            "score": pointer.get("score"),
+            "mutations": [m.to_dict() for m in snap.mutations],
+        }
+        if not candidate_id:
+            summary.update(profile_path=str(snap.profile_path), mutation_count=len(snap.mutations))
+        if verification_policy:
+            summary["verification_policy"] = verification_policy
         summary["export_path"] = str(written)
         summary["wrote_user_agents"] = bool(write_user)
         if write_user:

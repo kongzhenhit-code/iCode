@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
 import shutil
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from chrys.foundation.platform.files import atomic_write_text
-from chrys.service.rsi.case_runner import CaseRunner, CaseRunResult, case_sessions_dir
+from chrys.service.rsi.case_runner import CaseRunner, CaseRunResult, Verification, case_sessions_dir
 from chrys.service.rsi.dataset import RsiCase, RsiDataset
 from chrys.service.rsi.engine_events import EngineEvent
 from chrys.service.rsi.errors import RsiBadRequest
@@ -47,6 +48,8 @@ class CaseEvalRecord:
     first_error: str | None = None
     """Why the first attempt failed, when the case ran a second time."""
 
+    verification: Verification | None = None
+
     @property
     def errored(self) -> bool:
         """The case could not run for a reason outside the agent; the judge never saw it."""
@@ -66,6 +69,7 @@ class CaseEvalRecord:
             "prompt": self.prompt,
             "attempts": self.attempts,
             "first_error": self.first_error,
+            **({"verification": dataclasses.asdict(self.verification)} if self.verification else {}),
         }
 
 
@@ -246,7 +250,7 @@ class ScriptBasedEvaluator:
             total_count=total,
             score=score,
         )
-        _write_artifacts(result)
+        _write_artifacts(result, dataset)
         return result
 
     async def _attempt(
@@ -366,6 +370,7 @@ def _record_for(
     judged = _judge(case, run, inputs=inputs)
     return CaseEvalRecord(
         case_id=case.case_id,
+        verification=run.verification,
         passed=judged.passed,
         score=judged.score,
         response_text=run.response_text,
@@ -421,11 +426,13 @@ def _keep_case_folder(scratch: Path, keep_in: Path, case_id: str) -> Path:
     return kept
 
 
-def _write_artifacts(result: EvalSuiteResult) -> None:
+def _write_artifacts(result: EvalSuiteResult, dataset: RsiDataset) -> None:
     result.output_dir.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(
-        result.scorecard_path,
-        json.dumps(result.to_scorecard(), ensure_ascii=True, indent=2) + "\n",
-    )
     lines = [json.dumps(record.to_dict(), ensure_ascii=True) for record in result.records]
     atomic_write_text(result.cases_path, "\n".join(lines) + ("\n" if lines else ""))
+    card = result.to_scorecard()
+    if any(r.verification for r in result.records):
+        cases = json.dumps([c.raw for c in dataset.cases], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+        card["dataset_sha256"] = hashlib.sha256(cases.encode("utf-8")).hexdigest()
+        card["cases_sha256"] = hashlib.sha256(result.cases_path.read_bytes()).hexdigest()
+    atomic_write_text(result.scorecard_path, json.dumps(card, ensure_ascii=True, indent=2) + "\n")

@@ -51,7 +51,14 @@ def candidates_root(store: RsiTaskStore, task_id: str) -> Path:
     return _task_run_dir(store, task_id) / CANDIDATES_DIRNAME
 
 
-def best_pointer_path(store: RsiTaskStore, task_id: str) -> Path:
+def best_pointer_path(store: RsiTaskStore, task_id: str, *, policy: str | None = None) -> Path:
+    """Verified scores never replace the standalone profile's install pointer."""
+    if policy is not None:
+        from chrys.service.rsi.verified import POLICIES
+
+        if policy not in POLICIES:
+            raise RsiBadRequest("Unknown verification policy")
+        return _task_run_dir(store, task_id) / f"best-verified-{policy}.json"
     return _task_run_dir(store, task_id) / BEST_POINTER_NAME
 
 
@@ -179,8 +186,8 @@ def write_best_pointer(
     return path
 
 
-def read_best_pointer(store: RsiTaskStore, task_id: str) -> dict[str, Any]:
-    path = best_pointer_path(store, task_id)
+def read_best_pointer(store: RsiTaskStore, task_id: str, *, policy: str | None = None) -> dict[str, Any]:
+    path = best_pointer_path(store, task_id, policy=policy)
     if not path.is_file():
         raise RsiNotFound(f"task {task_id} has no best candidate yet (run optimize)")
     data = read_json(path)
@@ -217,6 +224,7 @@ def maybe_update_best_pointer(
     profile_path: Path,
     kind: str,
     base: str,
+    policy: str | None = None,
 ) -> bool:
     """Write ``best.json`` only when this run should replace the previous best.
 
@@ -229,7 +237,7 @@ def maybe_update_best_pointer(
     base was recorded counts as a different base. Returns True when the
     pointer was written.
     """
-    path = best_pointer_path(store, task_id)
+    path = best_pointer_path(store, task_id, policy=policy)
     if path.is_file():
         try:
             existing = read_json(path)
@@ -254,23 +262,27 @@ def maybe_update_best_pointer(
             "profile_path": str(profile_path),
             "kind": kind,
             "base": base,
+            **({"verification_policy": policy} if policy else {}),
         },
     )
     return True
 
 
-def best_export_path(store: RsiTaskStore, task_id: str, profile_name: str) -> Path:
+def best_export_path(store: RsiTaskStore, task_id: str, profile_name: str, *, policy: str | None = None) -> Path:
     """Default install target: ``<task>/export/<name>.yaml`` (never auto-writes user agents)."""
     export_dir = ensure_directory(task_dir(store.tasks_root, task_id) / "export")
+    if policy is not None:
+        policy_dir = best_pointer_path(store, task_id, policy=policy).stem
+        export_dir = ensure_directory(export_dir / policy_dir)
     safe = profile_name.strip() or "candidate"
     if not is_filename_safe_profile_name(safe):
         raise RsiBadRequest(f"invalid profile name for export: {profile_name!r}")
     return export_dir / f"{safe}.yaml"
 
 
-def dump_best_summary(store: RsiTaskStore, task_id: str) -> dict[str, Any]:
+def dump_best_summary(store: RsiTaskStore, task_id: str, *, policy: str | None = None) -> dict[str, Any]:
     """JSON-serializable best pointer + mutations."""
-    pointer = read_best_pointer(store, task_id)
+    pointer = read_best_pointer(store, task_id, policy=policy)
     candidate_id = str(pointer["candidate_id"])
     snap = load_candidate(store, task_id, candidate_id)
     return {

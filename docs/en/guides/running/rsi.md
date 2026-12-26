@@ -91,6 +91,43 @@ Output reports `passed=N/M` and `errored=K`. Cases that hit an external failure 
 
 > If cases define `fixture`, you can run a no-model dry run with `icode rsi eval --task rsi-<id> --stub`. When passing `--out DIR`, choose a directory outside any git repository and outside all seed sources.
 
+#### Check live answers before grading
+
+Use `--verified` with live `eval` or `optimize --agent`. The agent drafts an answer first. A bounded local solver can replace its text after checking the problem constraints. The judge runs after selection. No model-generated program is executed. Changes to files or other tool side effects are outside the scope of text correction.
+
+| Option | Coverage |
+|---|---|
+| No option | Keep the live answer |
+| `--verified operations` | Expiring inventory, preemptive job queues, versioned ledgers and resource selection |
+| `--verified routes` | Single-day, single-vehicle routing with time windows and costs for up to eight stops |
+| `--verified all` or `--verified` | Both groups |
+
+Only recognized tables and rules are supported. A route can cost one more request to the subject model to extract structured inputs from the task. The verifier checks the stop table, matrix, timing, costs and formatting against the prompt before enumerating routes and ranking feasible options. Unsupported cases and failed extractions preserve the draft. An extraction outage cannot promote a candidate in verified optimization. The draft and checks share the attempt budget.
+
+Local solvers also accept structured JSON. This example receives ten units and ships seven. The answer `0|5|2|K:3` gives the expired quantity, the two shipment totals and closing stock.
+
+```json
+{"schema":"stock_v1","customers":["P","Q"],"rows":["1 K:7:10 2 1","2 - 3 1"]}
+```
+
+Each policy has its own best-candidate pointer. Use the same `--verified` option on `install` to export that profile. YAML contains only the profile. Continue to enable checks explicitly in RSI commands. Normal chat is unchanged.
+
+#### Compare policies on the same drafts
+
+Use a trusted text-only development dataset and a different directory outside the repository for each run. The Bash example retains every round. A run with incorrect answers can exit 1 and still produce a complete scorecard.
+
+```bash
+for round in 1 2 3; do
+  icode rsi eval --dataset ./dev.json --profile ./agent.yaml -m my-model \
+    --verified all --out "../eval-$round" --json
+done
+icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.json --json
+```
+
+`compete` needs at least two complete `--verified all` runs. Keep each scorecard beside its original `cases.jsonl`, which contains prompts, model drafts, solver decisions and possibly route inputs. Keep private records local. Only declarative text checks are supported. Scripts, file checks, repeated sessions and retries are rejected.
+
+The command scores four fixed policies on shared drafts and chooses one for the full dataset. A winner must beat direct answers in every round without reducing any case's pass count. Rank by worst round gain, total gain, fewer extra calls, then simpler coverage. If no policy qualifies, the result is `direct`. Inspect `diagnostics` for corrections, introduced errors and remaining failures by reason. Legacy results have `evidence_bound=false` and cannot be mixed with digest-bound runs. Keep different models and profiles separate. Run the recommended policy again on independent held-out examples before adoption. No profile is installed automatically.
+
 ### 5. Run gated optimization
 
 ```bash
