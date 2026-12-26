@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from chrys.service.rsi import case_runner
 from chrys.service.rsi.competition import compete
 from chrys.service.rsi.errors import RsiBadRequest
 from tests.service.rsi.test_competition import _runs
@@ -41,7 +42,7 @@ def test_require_consistency_even_for_an_unsupported_last_case(tmp_path: Path) -
         compete(dataset, cards)
 
 
-@pytest.mark.parametrize("version", [None, True, 1.0, "1", 0, -1, 3])
+@pytest.mark.parametrize("version", [None, True, 1.0, "1", 0, -1, getattr(case_runner, "VERIFIER_REVISION", 1) + 1])
 def test_bad_revision_on_every_record_does_not_make_it_valid(tmp_path: Path, version: object) -> None:
     dataset, cards = _runs(tmp_path)
     for path in cards:
