@@ -357,24 +357,36 @@ def _unordered_table(data: dict[str, Any], size: int) -> dict[str, Any] | None:
     return {**data, "rows": operations_check.validate_operation_table(data)}
 
 
+def _protocol_keys(prompt: str, *, include_object: bool) -> tuple[str | None, str | None]:
+    """Keep the broad holdout object key separate from the validated table key."""
+    if not prompt.lstrip().startswith("{"):
+        return None, None
+    raw = None
+    try:
+        data = json.loads(
+            prompt, object_pairs_hook=_unique, parse_float=_reject_fraction, parse_constant=_reject_fraction
+        )
+        if isinstance(data, dict) and isinstance(data.get("schema"), str):
+            if include_object:
+                raw = json.dumps(data, sort_keys=True, ensure_ascii=True)
+            if table := _unordered_table(data, len(prompt)):
+                return raw, json.dumps(table, sort_keys=True, ensure_ascii=True)
+    except ValueError, RsiBadRequest, RecursionError:
+        # An unsupported table keeps the original text and any parsed object key.
+        pass
+    return raw, None
+
+
 def _prompt_keys(dataset: RsiDataset) -> set[tuple[str, str]]:
     """Keep the text check and also recognize reserialized protocol objects."""
     keys = set()
     for case in dataset.cases:
         keys.add(("text", _normalize(case.prompt)))
-        if not case.prompt.lstrip().startswith("{"):
-            continue
-        try:
-            data = json.loads(
-                case.prompt, object_pairs_hook=_unique, parse_float=_reject_fraction, parse_constant=_reject_fraction
-            )
-            if isinstance(data, dict) and isinstance(data.get("schema"), str):
-                keys.add(("protocol", json.dumps(data, sort_keys=True, ensure_ascii=True)))
-                if table := _unordered_table(data, len(case.prompt)):
-                    keys.add(("table", json.dumps(table, sort_keys=True, ensure_ascii=True)))
-        except ValueError, RsiBadRequest, RecursionError:
-            # An unsupported table keeps the original text and any parsed object key.
-            continue
+        raw, table = _protocol_keys(case.prompt, include_object=True)
+        if raw is not None:
+            keys.add(("protocol", raw))
+        if table is not None:
+            keys.add(("table", table))
     return keys
 
 
@@ -555,13 +567,37 @@ def _omission_groups(dataset: RsiDataset) -> dict[str, list[str]]:
     return groups if len(groups) > 1 else {}
 
 
+def _protocol_groups(exact: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Parse each distinct prompt once. Keep arbitrary text and unknown schemas exact."""
+    representatives: dict[str, str] = {}
+    aliases = {}
+    for prompt in exact:
+        if len(prompt) > 32_768:
+            continue
+        try:
+            _, table = _protocol_keys(prompt, include_object=False)
+        except KeyError, TypeError, OverflowError:
+            # Optional grouping must not invalidate a scored free-text case.
+            continue
+        if table is not None:
+            first = representatives.setdefault(table, prompt)
+            if first != prompt:
+                aliases[prompt] = first
+    if not aliases:
+        return {}
+    merged: dict[str, list[str]] = {}
+    for prompt, ids in exact.items():
+        merged.setdefault(aliases.get(prompt, prompt), []).extend(ids)
+    return merged
+
+
 def _leave_one_out(
     before: list[dict[str, bool]],
     after: list[dict[str, bool]],
     difference: dict[str, Any],
     groups: dict[str, list[str]],
 ) -> dict[str, int | bool] | None:
-    """Omit every occurrence of one exact prompt across all rounds, keeping the original pairing."""
+    """Omit each group across all rounds, keeping the original pairing."""
     if len(groups) < 2:
         return None
     rounds = list(zip(difference["gain_per_round"], before, after, strict=True))
@@ -581,6 +617,32 @@ def _leave_one_out(
         "strict_gain_for_all_omissions": strict_count == len(groups),
         "strict_gain_lost": difference["strict_gain"] and strict_count < len(groups),
     }
+
+
+def _omission_reports(
+    dataset: RsiDataset,
+    baseline: list[dict[str, bool]],
+    drafts: list[dict[str, bool]],
+    verified: list[dict[str, bool]],
+    independent: dict[str, Any],
+    paired: dict[str, Any],
+) -> dict[str, Any]:
+    def evaluate(groups: dict[str, list[str]]) -> dict[str, Any]:
+        return {
+            "omissions": len(groups) if len(groups) > 1 else 0,
+            "independent": _leave_one_out(baseline, verified, independent, groups),
+            "paired": _leave_one_out(drafts, verified, paired, groups),
+        }
+
+    exact = _omission_groups(dataset)
+    reports = {"leave_one_out": evaluate(exact)}
+    if merged := _protocol_groups(exact):
+        reports["protocol_leave_one_out"] = {
+            "exact_prompts": len(exact),
+            "groups": len(merged),
+            **evaluate(merged),
+        }
+    return reports
 
 
 def _pairing_sensitivity(direct: list[int], verified: list[int], *, has_regression: bool) -> dict[str, int | bool]:
@@ -668,7 +730,6 @@ def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: l
     direct_totals, verified_totals = _totals(baseline), _totals(verified)
     independent = _difference(baseline, verified)
     paired = _difference(drafts, verified)
-    groups = _omission_groups(dataset)
     return {
         "dataset_id": dataset.dataset_id,
         "policy": policy,
@@ -687,11 +748,7 @@ def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: l
             has_regression=bool(independent["regressed"]),
         ),
         "paired": paired,
-        "leave_one_out": {
-            "omissions": len(groups),
-            "independent": _leave_one_out(baseline, verified, independent, groups),
-            "paired": _leave_one_out(drafts, verified, paired, groups),
-        },
+        **_omission_reports(dataset, baseline, drafts, verified, independent, paired),
         "verification": coverage,
         "attribution": attribution,
         "extra_calls_per_round": [sum(row.calls for row in run.values()) for run in runs],

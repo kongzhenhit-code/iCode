@@ -10,6 +10,7 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from chrys.app.cli import headless
 from chrys.app.cli.rsi_headless import build_candidate_runner_factory, build_case_runner
@@ -319,6 +320,17 @@ def _expanded_path(value: str | None) -> Path | None:
     return Path(value).expanduser()
 
 
+def _omission_lines(name: str, stats: dict[str, Any]) -> list[str]:
+    lines = [f"{name}.{key}={stats[key]}" for key in ("exact_prompts", "groups") if key in stats]
+    if not stats["omissions"]:
+        return [*lines, f"{name}=insufficient_cases"]
+    lines.append(f"{name}.omissions={stats['omissions']}")
+    for mode in ("independent", "paired"):
+        for key, value in stats[mode].items():
+            lines.append(f"{name}.{mode}.{key}={str(value).lower()}")
+    return lines
+
+
 def _usage_lines(usage: dict[str, list[dict[str, int | None]]]) -> list[str]:
     lines = []
     for group, rounds in usage.items():
@@ -456,14 +468,9 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
         lines.append(f"verification.introduced={coverage['introduced']}")
         for key, value in report["pairing_sensitivity"].items():
             lines.append(f"pairing_sensitivity.{key}={str(value).lower()}")
-        omissions = report["leave_one_out"]
-        if omissions["omissions"]:
-            lines.append(f"leave_one_out.omissions={omissions['omissions']}")
-            for name in ("independent", "paired"):
-                for key, value in omissions[name].items():
-                    lines.append(f"leave_one_out.{name}.{key}={str(value).lower()}")
-        else:
-            lines.append("leave_one_out=insufficient_cases")
+        for name in ("leave_one_out", "protocol_leave_one_out"):
+            if name in report:
+                lines.extend(_omission_lines(name, report[name]))
         for key, values in report["attribution"].items():
             lines.append(f"attribution.{key}={','.join(map(str, values)) or 'none'}")
         lines.append(f"extra_calls_per_round={','.join(map(str, report['extra_calls_per_round']))}")

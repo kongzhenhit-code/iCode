@@ -559,3 +559,134 @@ def test_compete_rejects_unbound_usage_even_on_legacy_batches(tmp_path):
         path.write_text(json.dumps(card), encoding="utf-8")
     with pytest.raises(RsiBadRequest):
         compete(dev, cards)
+
+
+def _stock_variants():
+    table = test_competition._STOCK_TABLE
+    return json.dumps(table), json.dumps({**table, "rows": table["rows"][::-1]}, sort_keys=True)
+
+
+def test_protocol_omissions_expose_one_table_supporting_a_strict_gain(compare_cli, capsys, monkeypatch):
+    stock, copy = _stock_variants()
+    prompts = {"s": stock, "q": stock, "t": copy, "x": "Repeat a word"}
+    monkeypatch.setattr(test_competition, "_PROMPTS", prompts)
+    for key in "sqt":
+        monkeypatch.setitem(test_competition._EXPECTED, key, "0|7|7|K:16")
+    args = compare_cli(direct_misses=("sqt",) * 3, wrong=("sqt",) * 3)
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["cases_per_round"] == 4
+    assert report["leave_one_out"]["omissions"] == 3
+    for mode in ("independent", "paired"):
+        assert report[mode]["gain_per_round"] == [3, 3, 3]
+        assert report[mode]["strict_gain"]
+        assert report["leave_one_out"][mode]["strict_gain_count"] == 3
+    grouped = {
+        "all_rounds_positive_count": 1,
+        "no_regression_count": 2,
+        "strict_gain_count": 1,
+        "strict_gain_for_all_omissions": False,
+        "strict_gain_lost": True,
+    }
+    assert report["protocol_leave_one_out"] == {
+        "exact_prompts": 3,
+        "groups": 2,
+        "omissions": 2,
+        "independent": grouped,
+        "paired": grouped,
+    }
+    assert rsi.main(args) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "leave_one_out.independent.strict_gain_count=3" in lines
+    assert "protocol_leave_one_out.exact_prompts=3" in lines
+    assert "protocol_leave_one_out.groups=2" in lines
+    assert "protocol_leave_one_out.paired.strict_gain_lost=true" in lines
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        test_competition._STOCK_TABLE,
+        test_competition._QUEUE_TABLE,
+        test_competition._PARALLEL_TABLE,
+        test_competition._ledger(),
+        test_competition._SELECTION,
+    ],
+)
+def test_one_protocol_group_has_no_omission_verdict(compare_cli, capsys, monkeypatch, table):
+    key = "items" if "items" in table else "rows"
+    copy = {**table, key: table[key][::-1]}
+    monkeypatch.setattr(test_competition, "_PROMPTS", {"s": json.dumps(table), "t": json.dumps(copy)})
+    args = compare_cli()
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["leave_one_out"]["omissions"] == 2
+    assert report["protocol_leave_one_out"] == {
+        "exact_prompts": 2,
+        "groups": 1,
+        "omissions": 0,
+        "independent": None,
+        "paired": None,
+    }
+    assert rsi.main(args) == 0
+    assert "protocol_leave_one_out=insufficient_cases" in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize(
+    "prompts",
+    [
+        ("Return ABC", "Return abc"),
+        ("Return ABC", "Return \uff21BC"),
+        ("Return a b", "Return a  b"),
+        ('{"schema":"custom","a":1}', '{"a":1,"schema":"custom"}'),
+        ('{"schema":"stock_v1","rows":[]}', '{"rows":[],"schema":"stock_v1"}'),
+        ('{"schema":"stock_v1","a":1,"a":2}', '{"schema":"stock_v1","a":2}'),
+        (
+            json.dumps(test_competition._QUEUE_TABLE),
+            json.dumps({**test_competition._QUEUE_TABLE, "report": ["Y", "X"]}),
+        ),
+    ],
+)
+def test_protocol_omissions_only_merge_validated_equivalent_tables(compare_cli, capsys, monkeypatch, prompts):
+    monkeypatch.setattr(test_competition, "_PROMPTS", dict(zip("st", prompts, strict=True)))
+    args = compare_cli()
+    assert rsi.main([*args, "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["leave_one_out"]["omissions"] == 2
+    assert "protocol_leave_one_out" not in result
+    assert rsi.main(args) == 0
+    assert "protocol_leave_one_out" not in capsys.readouterr().out
+
+
+def test_protocol_omissions_preserve_case_regressions_and_exact_text_controls(compare_cli, capsys, monkeypatch):
+    stock, copy = _stock_variants()
+    prompts = {"s": stock, "t": copy, "x": "Repeat ABC", "q": "Repeat abc"}
+    monkeypatch.setattr(test_competition, "_PROMPTS", prompts)
+    for key in "st":
+        monkeypatch.setitem(test_competition._EXPECTED, key, "0|7|7|K:16")
+    args = compare_cli(direct_misses=("s", "s"), wrong=("st", "st"), penalize="t")
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    grouped = report["protocol_leave_one_out"]
+    assert (grouped["exact_prompts"], grouped["groups"]) == (4, 3)
+    assert report["paired"]["regressed"] == ["t"]
+    assert grouped["paired"]["no_regression_count"] == 1
+    assert grouped["independent"]["no_regression_count"] == 3
+
+
+@pytest.mark.parametrize("error", [KeyError, TypeError, OverflowError])
+def test_unreadable_protocol_keeps_exact_omission_report(compare_cli, capsys, monkeypatch, error):
+    from chrys.service.rsi import competition
+
+    def reject_table(data, size):
+        raise error("invalid table")
+
+    stock, copy = _stock_variants()
+    monkeypatch.setattr(test_competition, "_PROMPTS", {"s": stock, "t": copy})
+    args = compare_cli()
+    assert rsi.main([*args, "--json"]) == 0
+    previous = json.loads(capsys.readouterr().out)
+    del previous["protocol_leave_one_out"]
+    monkeypatch.setattr(competition, "_unordered_table", reject_table)
+    assert rsi.main([*args, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == previous
