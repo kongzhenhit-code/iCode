@@ -1,0 +1,202 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Exercise paired policy selection on actual evaluator artifacts from synthetic sessions."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from chrys.service.rsi.case_runner import CaseRunResult
+from chrys.service.rsi.competition import compete
+from chrys.service.rsi.dataset import RsiCase, load_dataset
+from chrys.service.rsi.errors import RsiBadRequest
+from chrys.service.rsi.evaluator import ScriptBasedEvaluator
+from chrys.service.rsi.verified import VerifiedRunner
+from tests.service.rsi.test_operations_check import _QUEUE, _STOCK
+from tests.service.rsi.test_route_check import _SOURCE, _YX, _spec
+
+_PROMPTS = {"s": _STOCK, "q": _QUEUE, "r": _SOURCE, "x": "Repeat a word"}
+_EXPECTED = {"s": "1|6|3|F:1,Y:5", "q": "XZY|03-04 08:35|03-04 08:42|03-04 08:47", "r": _YX, "x": "ok"}
+_PRIVATE = "private draft"
+
+
+class _Drafts:
+    def __init__(self, n: int, wrong: str):
+        self.n, self.wrong = n, wrong
+
+    async def run_case(self, case: RsiCase, workdir: Path) -> CaseRunResult:
+        draft = _PRIVATE if case.case_id in self.wrong else _EXPECTED[case.case_id] + "\n"
+        return CaseRunResult(case.case_id, draft, workdir, session_id=f"session-{self.n}-{case.case_id}")
+
+
+def _runs(
+    tmp_path: Path, wrong: tuple[str, ...] = ("sqr", "sr"), *, penalize: str = "", invalid_route: bool = False
+) -> tuple[Path, list[Path]]:
+    async def complete(_prompt: str) -> str:
+        return "{}" if invalid_route else json.dumps(_spec())
+
+    path = tmp_path / "dataset.json"
+    cases = []
+    for key, prompt in _PROMPTS.items():
+        # Deliberately let one rubric prefer the incorrect draft to expose judge-driven selection.
+        expect = {"response_contains": [_PRIVATE if key in penalize else _EXPECTED[key]]}
+        cases.append({"case_id": key, "prompt": prompt, "evaluation": {"method": "script_based", "expect": expect}})
+    path.write_text(json.dumps({"dataset_id": "suite", "cases": cases}), encoding="utf-8")
+    dataset = load_dataset(path)
+    cards = []
+    for n, misses in enumerate(wrong):
+        runner = VerifiedRunner(_Drafts(n, misses), complete, policy="all", timeout=60)
+        result = asyncio.run(ScriptBasedEvaluator(runner).run_suite(dataset, output_dir=tmp_path / "runs"))
+        cards.append(result.scorecard_path)
+    return path, cards
+
+
+def test_paired_results_and_costs(tmp_path: Path) -> None:
+    path, cards = _runs(tmp_path)
+    result = compete(path, cards)
+    stats = result["policies"]
+    assert result["winner"] == "all"
+    assert stats["direct"]["passed_per_round"] == [1, 2]
+    assert stats["operations"]["passed_per_round"] == [3, 3]
+    assert stats["routes"]["passed_per_round"] == [2, 3]
+    assert stats["all"]["passed_per_round"] == [4, 4]
+    assert stats["all"]["worst_gain"] == 2
+    assert stats["all"]["total_gain"] == 5
+    assert stats["all"]["extra_calls"] == stats["routes"]["extra_calls"] == 2
+    assert stats["operations"]["extra_calls"] == stats["direct"]["extra_calls"] == 0
+    assert result["diagnostics"]["stock.format"]["corrected"] == 2
+    assert _PRIVATE not in json.dumps(result)
+    assert compete(path, cards[::-1])["winner"] == "all"
+
+
+def test_binding_requires_a_complete_pair_for_every_round_or_none(tmp_path: Path) -> None:
+    path, cards = _runs(tmp_path)
+    assert compete(path, cards)["evidence_bound"] is True
+    for i, card in enumerate(cards):
+        payload = json.loads(card.read_text(encoding="utf-8"))
+        for field in ("cases_sha256", "dataset_sha256"):
+            partial = {k: v for k, v in payload.items() if k != field}
+            card.write_text(json.dumps(partial), encoding="utf-8")
+            with pytest.raises(RsiBadRequest, match="together"):
+                compete(path, cards)
+        del payload["cases_sha256"], payload["dataset_sha256"]
+        card.write_text(json.dumps(payload), encoding="utf-8")
+        if i == 0:
+            with pytest.raises(RsiBadRequest, match="mix"):
+                compete(path, cards)
+    result = compete(path, cards)
+    assert result["evidence_bound"] is False
+    assert result["winner"] == "all"
+
+
+def test_binding_covers_raw_case_bytes_and_canonical_rubric(tmp_path: Path) -> None:
+    path, cards = _runs(tmp_path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    formatted = json.dumps(raw, ensure_ascii=False, indent=2, sort_keys=True)
+    path.write_text(formatted, encoding="utf-8")
+    assert compete(path, cards)["evidence_bound"] is True
+    # A weaker check can give exactly the same scores but changes the evaluation.
+    raw["cases"][0]["evaluation"]["expect"]["response_contains"] = ["F:1"]
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(RsiBadRequest, match="dataset_sha256"):
+        compete(path, cards)
+    path.write_text(formatted, encoding="utf-8")
+    details = cards[0].with_name("cases.jsonl")
+    details.write_text(" " + details.read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(RsiBadRequest, match="cases_sha256"):
+        compete(path, cards)
+
+
+@pytest.mark.parametrize(
+    ("wrong", "winner"), [(("s", "q"), "operations"), (("r", "r"), "routes"), (("sqr", ""), "direct")]
+)
+def test_ties_and_weak_round(tmp_path: Path, wrong: tuple[str, ...], winner: str) -> None:
+    assert compete(*_runs(tmp_path, wrong))["winner"] == winner
+
+
+def test_declined_route_still_costs_one_call(tmp_path: Path) -> None:
+    result = compete(*_runs(tmp_path, invalid_route=True))
+    assert result["winner"] == "operations"
+    assert result["policies"]["all"]["extra_calls"] == 2
+    assert result["diagnostics"]["route.ungrounded"]["remaining"] == 2
+
+
+def test_net_gain_cannot_hide_per_case_regression(tmp_path: Path) -> None:
+    result = compete(*_runs(tmp_path, ("sqr", "sqr"), penalize="r"))
+    stats = result["policies"]["all"]
+    assert stats["worst_gain"] == 1
+    assert stats["regressed"] == ["r"]
+    assert stats["blocked_by"] == ["case_regression"]
+    assert result["winner"] == "operations"
+    assert result["diagnostics"]["route.format"]["introduced"] == 2
+
+
+def test_unpaired_or_non_text_inputs_refused(tmp_path: Path) -> None:
+    path, cards = _runs(tmp_path)
+    for invalid in (cards[:1], [cards[0]] * 2):
+        with pytest.raises(RsiBadRequest):
+            compete(path, invalid)
+    original = json.loads(path.read_text(encoding="utf-8"))
+    script = tmp_path / "check.py"
+    script.write_text("from pathlib import Path\nPath(__file__).with_suffix('.ran').touch()", encoding="utf-8")
+    for field in ({"script": script.name}, {"expect": {"files_exist": ["a"]}}):
+        original["cases"][0]["evaluation"] = {"method": "script_based", **field}
+        path.write_text(json.dumps(original), encoding="utf-8")
+        with pytest.raises(RsiBadRequest, match="declarative"):
+            compete(path, cards)
+        assert not script.with_suffix(".ran").exists()
+
+
+@pytest.mark.parametrize(
+    ("part", "field", "value"),
+    [
+        ("card", "dataset_id", "different"),
+        ("card", "score", 0.125),
+        ("card", "passed", 1),
+        ("card", "total", 0),
+        ("card", "errored", True),
+        ("card", "cases", []),
+        ("summary", "passed", False),
+        ("summary", "case_id", "q"),
+        ("summary", "attempts", 2),
+        ("row", "session_id", "session-0-s"),
+        ("row", "session_id", None),
+        ("row", "case_id", "x"),
+        ("row", "attempts", True),
+        ("row", "error", "failure"),
+        ("row", "first_error", "retry"),
+        ("row", "response_text", "changed"),
+        ("row", "prompt", "changed"),
+        ("row", "findings", [{"code": "agent_error"}]),
+        ("row", "verification", None),
+        ("trace", "policy", "operations"),
+        ("trace", "solver", "none"),
+        ("trace", "winner", "direct"),
+        ("trace", "draft", _YX),
+        ("trace", "extra_calls", True),
+        ("trace", "spec", None),
+        ("trace", "spec", _spec(start="07:35")),
+        ("trace", "reason", "extract_timeout"),
+    ],
+)
+def test_reject_inconsistent_artifacts(tmp_path: Path, part: str, field: str, value: object) -> None:
+    path, cards = _runs(tmp_path)
+    card = cards[1]
+    details = card.with_name("cases.jsonl")
+    payload = json.loads(card.read_text(encoding="utf-8"))
+    rows = [json.loads(line) for line in details.read_text(encoding="utf-8").splitlines()]
+    targets = {"card": payload, "summary": payload["cases"][0], "row": rows[0], "trace": rows[2]["verification"]}
+    targets[part][field] = value
+    details.write_text("".join(json.dumps(row) + "\n" for row in reversed(rows)), encoding="utf-8")
+    # Preserve the binding so these cases exercise semantic checks after the digest check.
+    if "cases_sha256" in payload:
+        payload["cases_sha256"] = hashlib.sha256(details.read_bytes()).hexdigest()
+    card.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(RsiBadRequest) as caught:
+        compete(path, cards)
+    assert _PRIVATE not in str(caught.value)

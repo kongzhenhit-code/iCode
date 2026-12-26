@@ -32,6 +32,19 @@ its conversation outgrew the model's context window.
 
 
 @dataclass(slots=True, frozen=True)
+class Verification:
+    """A pre-judge decision. Includes the unmodified draft for paired comparisons."""
+
+    policy: str
+    draft: str
+    solver: str
+    reason: str
+    winner: str
+    extra_calls: int
+    spec: dict[str, object] | None = None
+
+
+@dataclass(slots=True, frozen=True)
 class CaseRunResult:
     """Outcome of executing one case prompt in an isolated workdir."""
 
@@ -42,6 +55,8 @@ class CaseRunResult:
     session_id: str | None = None
     error_cause: CaseErrorCause = "environment"
     """Meaningful only when ``error`` is set."""
+
+    verification: Verification | None = None
 
     @property
     def ok(self) -> bool:

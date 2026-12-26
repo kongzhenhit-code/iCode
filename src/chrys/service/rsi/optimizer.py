@@ -252,6 +252,7 @@ class OptimizeLoop:
         events: OptimizeEvents | None = None,
         run_id: str | None = None,
         kind: str = "stub",
+        verification_policy: str | None = None,
     ) -> OptimizeResult:
         """Run the gated optimize loop.
 
@@ -279,6 +280,8 @@ class OptimizeLoop:
         opt_run = (run_id or new_optimize_run_id()).strip() or new_optimize_run_id()
         run_kind = "live" if kind == "live" else "stub"
 
+        if verification_policy is not None and run_kind != "live":
+            raise RsiBadRequest("Verification requires live evaluation")
         baseline_id = f"{opt_run}-baseline"
         baseline_snap = materialize_candidate(
             self.store,
@@ -437,6 +440,7 @@ class OptimizeLoop:
             profile_path=best_snap.profile_path,
             kind=run_kind,
             base=profile_fingerprint(baseline_snap.profile_path),
+            policy=verification_policy,
         )
         _write_candidate_score_meta(
             best_snap,
@@ -445,7 +449,7 @@ class OptimizeLoop:
             best=updated,
         )
 
-        pointer = read_best_pointer(self.store, task_id)
+        pointer = read_best_pointer(self.store, task_id, policy=verification_policy)
         # best_eval is always from a full-suite evaluate (baseline or confirmed adopt).
         perfect = best_eval.passed_count == best_eval.total_count and best_eval.total_count > 0
         return OptimizeResult(

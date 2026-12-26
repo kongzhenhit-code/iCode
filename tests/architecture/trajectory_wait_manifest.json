@@ -6020,7 +6020,7 @@
         ["wrapper", "await self.evaluate_dataset(dataset_path, runner=runner, output_dir=out, task_id=task_id)", "unresolved", "chrys.service.rsi.context.RsiServiceContext.evaluate_dataset"]
       ],
       "RsiServiceContext.optimize_task": [
-        ["awaitable", "await loop.run(task_id, base_profile=profile, evaluate=evaluate, max_epochs=epochs, instruction=task.optimization_instruction, events=events, run_id=run_id, kind=run_kind)", "unresolved"]
+        ["awaitable", "await loop.run(task_id, base_profile=profile, evaluate=evaluate, max_epochs=epochs, instruction=task.optimization_instruction, events=events, run_id=run_id, kind=run_kind, verification_policy=verification_policy)", "unresolved"]
       ],
       "RsiServiceContext.optimize_task.evaluate": [
         ["wrapper", "await self.evaluate_dataset(dataset_path, runner=runner, output_dir=out, task_id=task_id, project=False, case_ids=case_ids)", "unresolved", "chrys.service.rsi.context.RsiServiceContext.evaluate_dataset"]
@@ -6083,6 +6083,20 @@
       ],
       "MockRsiProvider.run": [
         ["wrapper", "await self._emit(request, on_event=on_event)", "unresolved", "chrys.service.rsi.provider.MockRsiProvider._emit"]
+      ]
+    },
+    "chrys.service.rsi.verified": {
+      "VerifiedRunner.choose": [
+        ["async_context", "async with asyncio.timeout_at(deadline)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(solve, prompt, draft)", "unresolved"],
+        ["async_context", "async with asyncio.timeout_at(deadline)", "unresolved"],
+        ["awaitable", "await self.complete(_ROUTE_HEADER + json.dumps(prompt, ensure_ascii=False))", "unresolved"],
+        ["async_context", "async with asyncio.timeout_at(deadline)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(solve_route, spec, draft)", "unresolved"]
+      ],
+      "VerifiedRunner.run_case": [
+        ["awaitable", "await self.runner.run_case(case, workdir)", "unresolved"],
+        ["wrapper", "await self.choose(case.prompt, result.response_text, remaining)", "unresolved", "chrys.service.rsi.verified.VerifiedRunner.choose"]
       ]
     },
     "chrys.service.rsi.worker": {

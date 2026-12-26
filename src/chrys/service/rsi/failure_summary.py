@@ -54,6 +54,13 @@ def summarize_failures(records: Sequence[CaseEvalRecord]) -> tuple[FailureSummar
             }
             for item in list(record.findings)[:_MAX_FINDINGS]
         )
+        if record.verification is not None:
+            trace = record.verification
+            # Do not copy the expected regex / literal into a verified optimizer run.
+            findings = (
+                {"code": "verification", "message": f"{trace.solver}/{trace.reason}, selected {trace.winner}"},
+                *({"code": finding["code"], "message": "Check failed"} for finding in findings),
+            )[:_MAX_FINDINGS]
         summaries.append(
             FailureSummary(
                 case_id=record.case_id,

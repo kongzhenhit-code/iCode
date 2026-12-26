@@ -25,11 +25,14 @@ from chrys.service.profiles.models.resolver import (
     format_available_profile_labels,
     loaded_with_active_model_profile,
     resolve_active_profile,
+    resolve_for_agent,
     resolve_profile_selector,
 )
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
 from chrys.service.rsi import RsiError, RsiServiceContext, build_rsi_service_context, validate_dataset_file
+from chrys.service.rsi.case_runner import CaseRunner
 from chrys.service.rsi.llm_optimizer import LlmOptimizer, complete_with_model_profile
+from chrys.service.rsi.verified import POLICIES, VerifiedRunner
 from chrys.service.rsi.workdir_seed import enclosing_git_work_tree
 
 
@@ -195,12 +198,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     optimize.add_argument("--json", action="store_true", help="Emit JSON")
 
+    for command in (eval_parser, optimize):
+        command.add_argument(
+            "--verified",
+            nargs="?",
+            const="all",
+            choices=POLICIES,
+            help="Check supported live answers before grading (may make one extra model call per route)",
+        )
+
+    race = commands.add_parser(
+        "compete", help="Rank verification policies on repeated verified evaluations", add_help=False
+    )
+    _add_help(race)
+    race.add_argument("--dataset", required=True, type=Path)
+    race.add_argument("--runs", required=True, type=Path, nargs="+", help="Full scorecards from --verified all")
+    race.add_argument("--json", action="store_true", help="Emit JSON")
+
     install = commands.add_parser(
         "install",
         help="Export the best gated candidate YAML (never auto-writes user agents)",
         add_help=False,
     )
     _add_help(install)
+    install.add_argument(
+        "--verified",
+        nargs="?",
+        const="all",
+        choices=POLICIES,
+        help="Export from a verified run (YAML alone does not enable execution checks)",
+    )
     install.add_argument("task_id", help="Task id that has been optimized")
     install.add_argument(
         "--out",
@@ -365,6 +392,12 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
             ),
         )
         return 0 if result["valid"] else 1
+    if args.command == "compete":
+        from chrys.service.rsi.competition import compete
+
+        decision = compete(args.dataset, args.runs)
+        _emit(decision, as_json=args.json, lines=[f"winner={decision['winner']}"])
+        return 0
     if args.command == "eval":
         return asyncio.run(_eval(ctx, args, prepared))
     if args.command == "optimize":
@@ -433,6 +466,25 @@ async def _eval(ctx: RsiServiceContext, args: argparse.Namespace, prepared: head
             model_registry=model_registry,
             timeout=args.timeout,
         )
+    if args.verified:
+        if args.stub:
+            _write_stderr("Error: --verified requires a live agent")
+            return 2
+        extractor = None
+        if args.verified != "operations":
+            registry = model_registry
+            if registry is None:
+                registry = ModelProfileRegistry()
+                registry.load_all()
+            subject = candidate or _load_agent_profile(args.agent)
+            if subject is None:
+                _write_stderr("Error: no subject profile for verification")
+                return 1
+            extractor = resolve_for_agent(registry, loaded.settings, subject)
+            if not is_model_profile_selectable(extractor):
+                _write_stderr("Error: no selectable model for verification")
+                return 1
+        runner = _verified_runner(runner, extractor, args.verified, args.timeout)
     out_dir = _expanded_path(args.out)
     if out_dir is not None:
         enclosing = enclosing_git_work_tree(out_dir)
@@ -490,6 +542,9 @@ async def _optimize(ctx: RsiServiceContext, args: argparse.Namespace, prepared: 
             _write_stderr(f"Error: agent profile not found: {args.agent}")
             return 1
 
+    if args.verified and not args.agent:
+        _write_stderr("Error: --verified requires --agent in optimize")
+        return 2
     optimizer = None
     runner_factory = None
     if args.agent or args.optimizer_model:
@@ -504,6 +559,7 @@ async def _optimize(ctx: RsiServiceContext, args: argparse.Namespace, prepared: 
         max_epochs=args.epochs,
         optimizer=optimizer,
         runner_factory=runner_factory,
+        verification_policy=args.verified,
     )
     payload = result.to_dict()
     _emit(
@@ -554,6 +610,17 @@ def _select_model(
     return profile, None
 
 
+def _verified_runner(
+    runner: CaseRunner, model: ModelProfile | None, policy: str, timeout: float, *, strict: bool = False
+) -> VerifiedRunner:
+    async def extract(prompt: str) -> str:
+        if model is None:
+            raise ValueError("No model configured for extraction")
+        return await complete_with_model_profile(model, prompt)
+
+    return VerifiedRunner(runner, extract, policy=policy, timeout=timeout, strict=strict)
+
+
 def _bind_live_optimizer(
     args: argparse.Namespace,
     prepared: headless.PreparedRuntime,
@@ -590,15 +657,27 @@ def _bind_live_optimizer(
     runner_factory = None
     if args.agent:
         loaded = loaded_with_active_model_profile(prepared.loaded, tester, Source.CLI)
-        runner_factory = build_candidate_runner_factory(
+        make_runner = build_candidate_runner_factory(
             loaded_settings=loaded,
             model_registry=registry,
             timeout=args.timeout,
         )
+        if args.verified:
+
+            def verified_factory(candidate: AgentProfile) -> CaseRunner:
+                extractor = resolve_for_agent(registry, loaded.settings, candidate)
+                return _verified_runner(make_runner(candidate), extractor, args.verified, args.timeout, strict=True)
+
+            runner_factory = verified_factory
+        else:
+            runner_factory = make_runner
     return optimizer, runner_factory
 
 
 def _install(ctx: RsiServiceContext, args: argparse.Namespace) -> int:
+    if args.candidate and args.verified:
+        _write_stderr("Error: --candidate and --verified select different sources")
+        return 2
     if args.user and not args.user_dir:
         _write_stderr("Error: --user requires an explicit --user-dir")
         return 2
@@ -614,8 +693,14 @@ def _install(ctx: RsiServiceContext, args: argparse.Namespace) -> int:
         user_agents_dir=_expanded_path(args.user_dir),
         write_user=bool(args.user),
         candidate_id=args.candidate,
+        verification_policy=args.verified,
         force=bool(args.force),
     )
+    if args.verified:
+        summary["verification_policy"] = args.verified
+        _write_stderr(
+            "Export contains the profile only. Enable verification separately with --verified " + args.verified
+        )
     _emit(
         summary,
         as_json=args.json,
