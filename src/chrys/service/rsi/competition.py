@@ -81,7 +81,7 @@ def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
     context = "business_context_version" in trace
     if "verifier_revision" in trace:
         revision = trace["verifier_revision"]
-        _require(type(revision) is int and revision in (1, VERIFIER_REVISION), "Invalid verifier_revision")
+        _require(type(revision) is int and revision in (1, 2, VERIFIER_REVISION), "Invalid verifier_revision")
         if trace["solver"] in ("stock", "queue", "ledger"):
             _require(context, "Missing business context for this verifier revision")
     if context:
@@ -104,6 +104,8 @@ def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
                         legacy=legacy_ledger and "verifier_revision" not in trace,
                         context=context or "verifier_revision" in trace,
                     )
+                elif name == "parallel" and trace["verifier_revision"] == 2:
+                    answer, reason = operations_check.solve_parallel(prompt, draft, legacy=True)
                 elif not context and "verifier_revision" not in trace and name in ("stock", "queue"):
                     answer, reason = operations_check.legacy_operation(name, prompt, draft)
                 else:

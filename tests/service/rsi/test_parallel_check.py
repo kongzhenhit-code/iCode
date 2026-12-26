@@ -150,3 +150,98 @@ async def test_normalization_must_not_change_literal_empty_lists(mark: str):
 async def test_whitespace_is_a_format_issue_not_a_workload_error():
     result, trace = await choose(json.dumps(_DATA), _REPORT + "\n")
     assert (result, trace.reason) == (_REPORT, "format")
+
+
+_RULES = _DISPATCH.partition("编号 到达时间")[0]
+_COLUMNS = "期限,工时分钟,编号,优先级,到达时间"
+_TABLE = [_COLUMNS, "08:01,2,91,1,07:02", "07:03,3,10,0,06:15", "08:00,1,41,0,07:49"]
+
+
+@pytest.mark.parametrize("separator", [" ", "\t", ",", "|"])
+async def test_schedule_uses_declared_columns_only_from_revision_three(separator: str):
+    lines = [row.replace(",", separator) for row in _TABLE]
+    if separator == "|":
+        lines.insert(1, "---|:---|:---:|---:|---")
+        lines = [f"| {line} |" for line in lines]
+    prompt = _RULES + "\r\n".join(lines)
+    answer, trace = await choose(prompt, policy="all")
+    assert (answer, trace.solver, trace.verifier_revision, trace.extra_calls) == ("2|1|41|-|0", "parallel", 3, 0)
+    assert _recompute(prompt, "draft", asdict(trace)) == answer
+    assert (await choose(prompt, answer))[1].reason == "verified"
+    for revision in (1, 2):
+        old = {
+            "policy": "all",
+            "solver": "none",
+            "reason": "unsupported",
+            "extra_calls": 0,
+            "verifier_revision": revision,
+        }
+        assert _recompute(prompt, "draft", old) == "draft"
+        with pytest.raises(RsiBadRequest):
+            _recompute(prompt, "draft", dict(asdict(trace), verifier_revision=revision))
+
+
+async def test_column_labels_distinguish_integer_fields_and_preserve_old_replay():
+    answer, trace = await choose(_DISPATCH)
+    assert _recompute(_DISPATCH, "draft", dict(asdict(trace), verifier_revision=2)) == answer
+    # Changing the labels alone makes the original job IDs the durations. Only 8 minutes can be worked.
+    changed = _DISPATCH.replace("编号 到达时间 优先级 工时分钟", "工时分钟 到达时间 优先级 编号")
+    assert (await choose(changed))[0] == "0|0|1,2,3|1,2,3|134"
+
+
+async def test_quoted_csv_preserves_the_same_fields():
+    quoted = _RULES + "\n".join('"' + row.replace(",", '","') + '"' for row in _TABLE)
+    assert (await choose(quoted))[0] == "2|1|41|-|0"
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("期限,", "编号,"),
+        ("期限,", ""),
+        ("期限,", "备注,期限,"),
+        ("期限,", "时限,"),
+        ("08:01,", "08:01,,"),
+        ("08:01,2,", "08:01,"),
+        ("08:01,2,", "08:01, ,"),
+        ("08:01,2,", "08:01 2,"),
+        ("08:01,2,", '08:01,"2,'),
+        ("08:01,2,", "08:01\t2,"),
+        ("不抢占", "可抢占"),
+    ],
+)
+async def test_unbound_or_ambiguous_schedule_keeps_the_draft(old: str, new: str):
+    prompt = (_RULES + "\n".join(_TABLE)).replace(old, new, 1)
+    answer, trace = await choose(prompt)
+    assert (answer, trace.solver) == ("draft", "none")
+
+
+@pytest.mark.parametrize("alignment", ["", "---|---|---|---", "---|---|x|---|---"])
+async def test_markdown_requires_full_alignment_row(alignment: str):
+    lines = [row.replace(",", "|") for row in _TABLE]
+    lines.insert(1, alignment)
+    assert (await choose(_RULES + "\n".join(lines)))[1].solver == "none"
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("91\t", "\t91\t"),
+        ("08:01\n", "08:01\t\n"),
+        ("\t1\t2\t", "\t\t1\t2\t"),
+        ("\t1\t2\t", "\t\t1 2\t"),
+        ("编号\t到达时间", "编号到达时间"),
+        ("到达时间", "到 达时间"),
+        ("到达时间\t", "到达时间\t\t"),
+        ("到达时间\t", "到达时间\n"),
+    ],
+)
+async def test_only_revision_two_collapses_misaligned_tsv_fields(old: str, new: str):
+    table = _DISPATCH.removeprefix(_RULES).replace(" ", "\t")
+    prompt = _RULES + table.replace(old, new, 1)
+    answer, trace = await choose(prompt)
+    assert (answer, trace.solver) == ("draft", "none")
+    assert _recompute(prompt, "draft", asdict(trace)) == "draft"
+    # Revision 2 collapsed whitespace in the header and rows. Replay its original decision.
+    _, original = await choose(_DISPATCH)
+    assert _recompute(prompt, "draft", dict(asdict(original), verifier_revision=2)) == "2|1|41|-|0"

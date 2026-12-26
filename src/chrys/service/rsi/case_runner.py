@@ -33,7 +33,7 @@ its conversation outgrew the model's context window.
 
 # Bump when a change in dispatch or solver semantics can change the selected reply.
 # Every decision carries the same revision, including unsupported and empty drafts.
-VERIFIER_REVISION = 2
+VERIFIER_REVISION = 3
 
 
 @dataclass(slots=True, frozen=True)

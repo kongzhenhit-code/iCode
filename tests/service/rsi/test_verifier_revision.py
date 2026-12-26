@@ -20,7 +20,7 @@ def test_revision_identifies_all_decisions_but_not_direct_answers(tmp_path: Path
         verified = json.loads(card.read_bytes())
         traces = [json.loads(line)["verification"] for line in card.with_name("cases.jsonl").read_bytes().splitlines()]
         assert {t["solver"] for t in traces} == {"stock", "queue", "route", "none"}
-        assert type(verified["verifier_revision"]) is int and verified["verifier_revision"] == 2
+        assert type(verified["verifier_revision"]) is int and verified["verifier_revision"] == 3
         assert all(t["verifier_revision"] == verified["verifier_revision"] for t in traces)
 
     direct = ScriptBasedEvaluator(StubCaseRunner())

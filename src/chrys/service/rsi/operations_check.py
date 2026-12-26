@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Replay bounded inventory and queue tables from JSON records or Chinese rule clauses.
+"""Replay bounded inventory and scheduling tables from JSON records or Chinese rule clauses.
 
 Each grammar consumes the complete instruction block. Unknown clauses must not
 silently become defaults. A draft affects the diagnosis only, never the replay.
@@ -8,6 +8,7 @@ silently become defaults. A draft affects the diagnosis only, never the replay.
 
 from __future__ import annotations
 
+import csv
 import json
 import re
 import unicodedata
@@ -417,12 +418,49 @@ _PARALLEL = (
     r"只输出一行,按工位编号依次写各自完成数,再写逾期编号列表、未完成编号列表、剩余工时,用半角竖线分隔各项",
     r"编号列表升序,半角逗号分隔,空列表写-",
     r"不加空格",
-    r"编号到达时间优先级工时分钟期限",
 )
+_JOB_COLUMNS = ("编号", "到达时间", "优先级", "工时分钟", "期限")
 _UNSIGNED = r"(?:0|[1-9][0-9]{0,8})"
 
 
-def _parallel_input(prompt: str) -> tuple[int, list[str], list[str]]:
+def _job_cells(line: str, separator: str) -> list[str]:
+    if separator == ",":
+        try:
+            cells = next(csv.reader([line], skipinitialspace=True, strict=True))
+        except csv.Error as exc:
+            raise ValueError("Invalid schedule CSV") from exc
+    elif separator == "|":
+        cells = line.removeprefix("|").removesuffix("|").split("|")
+    elif separator == "\t":
+        cells = line.split("\t")
+    else:
+        cells = re.split(" +", line)
+    cells = [value.strip(" ") for value in cells]
+    if len(cells) != len(_JOB_COLUMNS) or any(not value or re.search(r"\s", value) for value in cells):
+        raise ValueError("Expected five nonempty schedule cells")
+    return cells
+
+
+def _job_table(lines: list[str]) -> list[str]:
+    """Bind every row to the same declared columns before validating the individual jobs."""
+    separator = next((sep for sep in ("|", ",", "\t") if sep in lines[0]), " ")
+    header = _job_cells(lines[0], separator)
+    if set(header) != set(_JOB_COLUMNS):
+        raise ValueError("Expected each schedule column exactly once")
+    order = [header.index(name) for name in _JOB_COLUMNS]
+    start = 2 if separator == "|" else 1
+    if len(lines) <= start:
+        raise ValueError("Missing schedule rows")
+    if separator == "|" and not all(re.fullmatch(":?-{3,}:?", v) for v in _job_cells(lines[1], separator)):
+        raise ValueError("Invalid Markdown alignment row")
+    rows = []
+    for line in lines[start:]:
+        cells = _job_cells(line, separator)
+        rows.append(" ".join(cells[index] for index in order))
+    return rows
+
+
+def _parallel_input(prompt: str, *, legacy: bool) -> tuple[int, list[str], list[str]]:
     if prompt.lstrip().startswith("{"):
         data = json.loads(prompt, object_pairs_hook=_unique)
         if (
@@ -434,19 +472,25 @@ def _parallel_input(prompt: str) -> tuple[int, list[str], list[str]]:
             raise ValueError("Invalid parallel schedule specification")
         return data["stations"], _strings(data["windows"], 12), _strings(data["rows"], 4096)
 
-    lines = [line.strip() for line in prompt.splitlines() if line.strip()]
+    # Preserve empty TSV cells. Revision 2 stripped all whitespace and found the first numeric row.
+    trim = None if legacy else " "
+    lines = [line.strip(trim) for line in prompt.splitlines() if line.strip(trim)]
+    grammar = (*_PARALLEL, "编号到达时间优先级工时分钟期限") if legacy else _PARALLEL
     for i, line in enumerate(lines[:21]):
-        if re.match(r"[0-9]+\s", line):
-            raw = " ".join(lines[:i])
-            if len(raw) > 2048 or re.search(r"\d\s+\d", raw):
-                break
-            header = "".join(raw.split())
-            # NFKC is useful for punctuation, but the requested empty-list
-            # literal and the digits of the schedule must not be rewritten.
-            if unicodedata.normalize("NFKC", header) != header.translate(str.maketrans("\uff0c\uff1a\uff1b", ",:;")):
-                break
-            spec = _parse_clauses(header, _PARALLEL)
-            return int(spec["stations"]), spec["windows"].split(","), lines[i:]
+        start = re.match(r"[0-9]+\s", line) if legacy else all(label in line for label in _JOB_COLUMNS)
+        if not start:
+            continue
+        raw = " ".join(lines[:i])
+        if len(raw) > 2048 or re.search(r"\d\s+\d", raw):
+            break
+        header = "".join(raw.split())
+        # NFKC is useful for punctuation, but the requested empty-list
+        # literal and the digits of the schedule must not be rewritten.
+        if unicodedata.normalize("NFKC", header) != header.translate(str.maketrans("\uff0c\uff1a\uff1b", ",:;")):
+            break
+        spec = _parse_clauses(header, grammar)
+        rows = lines[i:] if legacy else _job_table(lines[i:])
+        return int(spec["stations"]), spec["windows"].split(","), rows
     raise ValueError("Missing parallel schedule table")
 
 
@@ -480,11 +524,11 @@ def _dispatch_report(result: Result, draft: str) -> tuple[str, str]:
     return answer, "verified"
 
 
-def solve_parallel(prompt: str, draft: str) -> tuple[str, str]:
+def solve_parallel(prompt: str, draft: str, *, legacy: bool = False) -> tuple[str, str]:
     """Report closed, overdue and unfinished work across a shared daily calendar."""
     if len(prompt) > 32_768 or len(draft) > 16_384:
         raise ValueError("Schedule input too large")
-    stations, windows, rows = _parallel_input(prompt)
+    stations, windows, rows = _parallel_input(prompt, legacy=legacy)
     shifts: list[tuple[int, int]] = []
     for window in windows:
         start, end = window.split("-")
