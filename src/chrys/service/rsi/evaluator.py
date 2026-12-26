@@ -468,7 +468,10 @@ def _write_artifacts(result: EvalSuiteResult, dataset: RsiDataset) -> None:
     lines = [json.dumps(record.to_dict(), ensure_ascii=True) for record in result.records]
     atomic_write_text(result.cases_path, "\n".join(lines) + ("\n" if lines else ""))
     card = result.to_scorecard()
-    if any(r.verification or r.verification_attempts for r in result.records):
+    # A baseline or failed-only verification run can carry evidence
+    # without a final verifier decision. A zero call count is still evidence.
+    evidence = "reference_execution_sha256" in card or "verification_extra_calls" in card
+    if evidence or any(r.verification for r in result.records):
         cases = json.dumps([c.raw for c in dataset.cases], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
         card["dataset_sha256"] = hashlib.sha256(cases.encode("utf-8")).hexdigest()
         card["cases_sha256"] = hashlib.sha256(result.cases_path.read_bytes()).hexdigest()
