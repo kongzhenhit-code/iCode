@@ -137,6 +137,8 @@ icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.j
 
 每组至少需要两轮带有两项摘要的完整 `--verified all` 记录。数据集、运行和会话 ID 均不可跨组复用。程序会对题面进行 Unicode 规范化、忽略大小写并合并多余空白，拒绝两组之间重复的题面。语义相同的改写仍需人工排查。
 
+如果任一计分卡或单题核验记录带有 `execution_sha256`，两组所有计分卡和每题核验记录都必须包含相同的 64 位小写十六进制摘要。报告只列出一次该摘要。全部省略该字段的旧记录仍可一起比较，此时请手动核对答题模型、配置、推理强度和超时设置。
+
 保留集只比较开发集选出的 `development_winner` 和 `direct`。所选策略必须每轮通过数均高于原答，且没有单题累计通过次数下降。否则最终 `winner` 回退为 `direct`，不再补选。查看 `holdout.status` 可区分确认通过（`confirmed`）、未通过（`rejected`）和开发集没有合格候选（`no_candidate`），原因见 `holdout.blocked_by`。`policies` 与 `holdout.policies` 均列出每轮通过数、额外调用总数和每轮都通过的题数（`passed_all_rounds`）。
 
 ### 5. 运行门控优化

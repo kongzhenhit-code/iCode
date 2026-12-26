@@ -71,6 +71,75 @@ def _runs(
     return path, cards
 
 
+def _stamp(path: Path, digest: object, *, change: str = "") -> None:
+    card = json.loads(path.read_text(encoding="utf-8"))
+    details = path.with_name("cases.jsonl")
+    rows = [json.loads(line) for line in details.read_text(encoding="utf-8").splitlines()]
+    if change != "missing_card":
+        card["execution_sha256"] = digest
+    for row in rows:
+        row["verification"]["execution_sha256"] = digest
+    last = rows[-1]["verification"]
+    if change == "missing_row":
+        del last["execution_sha256"]
+    elif change == "null_row":
+        last["execution_sha256"] = None
+    elif change == "different_row":
+        last["execution_sha256"] = "b" * 64
+    details.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    card["cases_sha256"] = hashlib.sha256(details.read_bytes()).hexdigest()
+    if change == "unbound":
+        del card["cases_sha256"], card["dataset_sha256"]
+    path.write_text(json.dumps(card), encoding="utf-8")
+
+
+def test_execution_digest_is_optional_but_must_match_across_rounds_and_holdout(tmp_path: Path) -> None:
+    dev, cards = _runs(tmp_path)
+    reserve, runs = _runs(tmp_path, holdout=True)
+
+    def confirm():
+        return compete(dev, cards, holdout_dataset=reserve, holdout_runs=runs)
+
+    legacy = confirm()
+    assert "execution_sha256" not in legacy
+    digest = "a" * 64
+    _stamp(cards[0], digest)
+    with pytest.raises(RsiBadRequest, match="execution_sha256"):
+        compete(dev, cards)
+    _stamp(cards[1], "b" * 64)
+    with pytest.raises(RsiBadRequest, match="execution_sha256"):
+        compete(dev, cards)
+    _stamp(cards[1], digest)
+    assert compete(dev, cards)["execution_sha256"] == digest
+    with pytest.raises(RsiBadRequest, match="execution_sha256"):
+        confirm()
+    for path in runs:
+        _stamp(path, "b" * 64)
+    with pytest.raises(RsiBadRequest, match="execution_sha256"):
+        confirm()
+    for path in runs:
+        _stamp(path, digest)
+    assert confirm() == {**legacy, "execution_sha256": digest}
+
+
+@pytest.mark.parametrize("value", [None, 42, "", "a" * 63, "a" * 65, "G" * 64, "A" * 64, "f" * 64 + "\n"])
+def test_invalid_execution_digest_is_not_legacy(tmp_path: Path, value: object) -> None:
+    dev, cards = _runs(tmp_path)
+    for path in cards:
+        _stamp(path, value)
+    with pytest.raises(RsiBadRequest, match="execution_sha256"):
+        compete(dev, cards)
+
+
+@pytest.mark.parametrize("change", ["missing_card", "missing_row", "null_row", "different_row", "unbound"])
+def test_execution_digest_binds_every_verification_to_its_scorecard(tmp_path: Path, change: str) -> None:
+    dev, cards = _runs(tmp_path)
+    for path in cards:
+        _stamp(path, "a" * 64, change=change)
+    with pytest.raises(RsiBadRequest, match="execution_sha256"):
+        compete(dev, cards)
+
+
 def test_paired_results_and_costs(tmp_path: Path) -> None:
     path, cards = _runs(tmp_path)
     result = compete(path, cards)

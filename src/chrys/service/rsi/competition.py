@@ -9,7 +9,7 @@ import json
 import re
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +59,30 @@ def _claim(value: str, seen: set[str]) -> None:
     _require(isinstance(value, str) and bool(value.strip()) and value == value.strip(), "Missing run or session ID")
     _require(value not in seen, "Repeated run or session ID")
     seen.add(value)
+
+
+def _execution(record: dict[str, Any]) -> str | None:
+    if "execution_sha256" not in record:
+        return None
+    digest = record["execution_sha256"]
+    _require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest) is not None, "Invalid execution_sha256")
+    return digest
+
+
+@dataclass(slots=True)
+class _Batch:
+    """All rounds, including an optional holdout, share one execution context."""
+
+    runs: set[str] = field(default_factory=set)
+    sessions: set[str] = field(default_factory=set)
+    execution: str | None = None
+
+    def claim_round(self, card: dict[str, Any], *, bound: bool) -> None:
+        digest = _execution(card)
+        _require(digest is None or bound, "execution_sha256 requires dataset and case digests")
+        _require(not self.runs or digest == self.execution, "Inconsistent execution_sha256 across runs")
+        _claim(card["run_id"], self.runs)
+        self.execution = digest
 
 
 def _index(rows: list[dict[str, Any]], expected: set[str]) -> dict[str, dict[str, Any]]:
@@ -130,11 +154,8 @@ def _replay(case: RsiCase, row: dict[str, Any], summary: dict[str, Any]) -> _Rep
     return _Replay(solver, trace["reason"], trace["extra_calls"], passed)
 
 
-def _round(
-    dataset: RsiDataset, digest: str, path: Path, runs: set[str], sessions: set[str]
-) -> tuple[bool, dict[str, _Replay]]:
+def _round(dataset: RsiDataset, digest: str, path: Path, batch: _Batch) -> tuple[bool, dict[str, _Replay]]:
     card = _read(path.read_text(encoding="utf-8"))
-    _claim(card["run_id"], runs)
     _match(card, dataset_id=dataset.dataset_id, total=dataset.sample_count, errored=0, solved_threshold=1.0)
     ids = {case.case_id for case in dataset.cases}
     summaries = _index(card["cases"], ids)
@@ -144,11 +165,13 @@ def _round(
     _require(bound == ("dataset_sha256" in card), "Both competition evidence digests are required together")
     if bound:
         _match(card, cases_sha256=hashlib.sha256(raw).hexdigest(), dataset_sha256=digest)
+    batch.claim_round(card, bound=bound)
     rows = _index([_read(line.decode("utf-8")) for line in raw.splitlines()], ids)
     replayed = {}
     for case in dataset.cases:
         row = rows[case.case_id]
-        _claim(row["session_id"], sessions)
+        _claim(row["session_id"], batch.sessions)
+        _require(_execution(row["verification"]) == batch.execution, "Inconsistent execution_sha256 in verification")
         replayed[case.case_id] = _replay(case, row, summaries[case.case_id])
     passed = sum(item.passed["all"] for item in replayed.values())
     _match(card, passed=passed, score=passed / dataset.sample_count)
@@ -196,8 +219,7 @@ def _normalize(text: str) -> str:
 def _load(
     dataset_path: Path,
     scorecards: list[Path],
-    runs: set[str],
-    sessions: set[str],
+    batch: _Batch,
     *,
     require_bound: bool,
     development: RsiDataset | None = None,
@@ -218,7 +240,7 @@ def _load(
             [case.raw for case in dataset.cases], sort_keys=True, ensure_ascii=True, separators=(",", ":")
         )
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        evidence = [_round(dataset, digest, path, runs, sessions) for path in scorecards]
+        evidence = [_round(dataset, digest, path, batch) for path in scorecards]
     except OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, RsiDatasetInvalid, re.error:
         raise RsiBadRequest("Invalid competition dataset, scorecard or case record") from None
 
@@ -237,10 +259,9 @@ def compete(
 ) -> dict[str, Any]:
     """Select on development drafts, then optionally confirm that one policy on fresh drafts."""
     _require((holdout_dataset is None) == (holdout_runs is None), "Pass --holdout-dataset and --holdout-runs together")
-    runs: set[str] = set()
-    sessions: set[str] = set()
+    batch = _Batch()
     confirm = holdout_dataset is not None
-    dataset, rounds, bound = _load(dataset_path, scorecards, runs, sessions, require_bound=confirm)
+    dataset, rounds, bound = _load(dataset_path, scorecards, batch, require_bound=confirm)
     policies = {name: _measure(name, rounds, consistency=confirm) for name in _POLICIES}
     eligible = [name for name in policies if not policies[name]["blocked_by"]]
 
@@ -269,13 +290,13 @@ def compete(
         "policies": policies,
         "diagnostics": {k: dict(v) for k, v in sorted(diagnostics.items())},
     }
+    if batch.execution is not None:
+        result["execution_sha256"] = batch.execution
     if holdout_dataset is None or holdout_runs is None:
         return result
 
     # Never rank the holdout. Only the development choice can displace direct.
-    held, checks, held_bound = _load(
-        holdout_dataset, holdout_runs, runs, sessions, require_bound=True, development=dataset
-    )
+    held, checks, held_bound = _load(holdout_dataset, holdout_runs, batch, require_bound=True, development=dataset)
     compared = {"direct": _measure("direct", checks, consistency=True)}
     if selected == "direct":
         status, reasons = "no_candidate", ["no_eligible_development_policy"]

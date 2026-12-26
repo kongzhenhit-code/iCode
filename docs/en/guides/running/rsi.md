@@ -137,6 +137,8 @@ icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.j
 
 Each dataset needs at least two complete `--verified all` runs with both digests. Use distinct dataset IDs, run IDs and session IDs. The command rejects shared prompts after Unicode normalization, case folding and whitespace cleanup. Check for paraphrases yourself.
 
+If any scorecard or case verification includes `execution_sha256`, every scorecard and verification in both groups must carry the same 64 lowercase hexadecimal digits. The report includes this digest once. Older runs that all omit it still work together. For those runs, check the model, profile, reasoning settings and timeout manually.
+
 The holdout compares only `development_winner` with `direct`. The final `winner` keeps the choice only if it beats `direct` every round and no case passes fewer times. Otherwise the result is `direct`, with no second selection. See `holdout.status` (`confirmed`, `rejected` or `no_candidate`) and `holdout.blocked_by`. Both `policies` and `holdout.policies` report passes per round, total extra calls and the number of cases passing every round (`passed_all_rounds`).
 
 ### 5. Run gated optimization
