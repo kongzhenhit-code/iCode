@@ -36,6 +36,8 @@ class _Replay:
     reason: str
     calls: int
     passed: dict[str, bool]
+    checked: bool
+    changed: bool
 
 
 def _require(ok: bool, message: str) -> None:
@@ -164,7 +166,8 @@ def _replay(case: RsiCase, row: dict[str, Any], summary: dict[str, Any]) -> _Rep
     _check_score(row, summary, passed[verified])
     findings = [{"code": f.code, "message": f.message} for f in results[final]]
     _match(row, findings=findings)
-    return _Replay(solver, trace["reason"], trace["extra_calls"], passed)
+    checked = solver != "none" and (solver != "route" or trace.get("spec") is not None)
+    return _Replay(solver, trace["reason"], trace["extra_calls"], passed, checked, final != draft)
 
 
 def _check_score(row: dict[str, Any], summary: dict[str, Any], ok: bool) -> None:
@@ -426,6 +429,26 @@ def _difference(before: list[dict[str, bool]], after: list[dict[str, bool]]) -> 
     }
 
 
+def _coverage(runs: list[dict[str, _Replay]], policy: str) -> dict[str, Any]:
+    """Count actual solver decisions separately from changes in the independent sample."""
+    skipped: Counter[str] = Counter()
+    corrected = introduced = 0
+    for run in runs:
+        for row in run.values():
+            if not row.checked:
+                skipped[f"{row.solver}.{row.reason}"] += 1
+            before, after = row.passed["direct"], row.passed[policy]
+            corrected += int(not before and after)
+            introduced += int(before and not after)
+    return {
+        "checked_per_round": [sum(row.checked for row in run.values()) for run in runs],
+        "changed_per_round": [sum(row.changed for row in run.values()) for run in runs],
+        "unchecked_by_reason": dict(sorted(skipped.items())),
+        "corrected": corrected,
+        "introduced": introduced,
+    }
+
+
 def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: list[Path]) -> dict[str, Any]:
     """Report independent and same-draft results in caller-specified order without ranking policies."""
     _require(
@@ -456,5 +479,6 @@ def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: l
         "verified": _totals(verified),
         "independent": _difference(baseline, verified),
         "paired": _difference(drafts, verified),
+        "verification": _coverage(runs, policy),
         "extra_calls_per_round": [sum(row.calls for row in run.values()) for run in runs],
     }

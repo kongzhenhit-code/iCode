@@ -168,6 +168,8 @@ icode rsi compare --dataset ./dev.json --baseline-runs A1/scorecard.json A2/scor
 
 Comparison requires matching execution and dataset digests, distinct run and session IDs, and complete single-attempt records with declarative text checks. Plain evaluations lack the required metadata. Digests check consistency but cannot establish sampling independence. This offline report neither selects a policy nor establishes statistical significance. A valid comparison exits successfully even with regressions. Keep case IDs and reports private as appropriate.
 
+Read `verification.checked_per_round` and `changed_per_round` alongside the scores. A solver can check a correct answer without changing it. Unrecognized prompts and unsuccessful route extractions are listed under `unchecked_by_reason`. `corrected` and `introduced` count transitions between failing and passing answers on the same drafts. When no answer changed, a higher independent score cannot be attributed to verification.
+
 ### 5. Run gated optimization
 
 ```bash

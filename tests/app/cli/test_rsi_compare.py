@@ -24,10 +24,10 @@ def compare_cli(tmp_path: Path, monkeypatch):
     context = rsi.build_rsi_service_context(tasks_root=tmp_path / "tasks")
     monkeypatch.setattr(rsi, "build_rsi_service_context", lambda: context)
 
-    def make(policy="operations", wrong=("s", "q")):
-        dataset, verified = _runs(tmp_path, policy=policy)
+    def make(policy="operations", direct_misses=("s", "q"), **options):
+        dataset, verified = _runs(tmp_path, policy=policy, **options)
         direct = []
-        for n, (card, misses) in enumerate(zip(verified, wrong, strict=True)):
+        for n, (card, misses) in enumerate(zip(verified, direct_misses, strict=True)):
             _stamp(card, "a" * 64)
             runner = ScriptBasedEvaluator(_Drafts(50 + n, misses, ""))
             result = asyncio.run(runner.run_suite(load_dataset(dataset), output_dir=tmp_path / "direct"))
@@ -143,3 +143,36 @@ def test_reject_incomparable_evidence_even_after_rehash(change, compare_cli, cap
     assert rsi.main([*args, "--json"]) == 1
     captured = capsys.readouterr()
     assert not captured.out and _PRIVATE not in captured.err and captured.err
+
+
+def test_report_distinguishes_unsupported_from_verified_unchanged(compare_cli, capsys):
+    args = compare_cli(direct_misses=("sx", "sx"), blank_routes=("sqrxt", "sqrxt"))
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["verification"]["checked_per_round"] == [0, 0]
+    assert report["verification"]["unchecked_by_reason"] == {"none.unsupported": 10}
+    assert report["verification"]["changed_per_round"] == [0, 0]
+    assert rsi.main(args) == 0
+    assert "verification.checked=0/10" in capsys.readouterr().out
+
+
+def test_failed_extraction_does_not_count_as_a_check(compare_cli, capsys):
+    args = compare_cli(direct_misses=("sq", "sq"), blank_routes=("", ""), invalid_route=True, policy="all")
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["verification"]["checked_per_round"] == [2, 2]
+    assert report["verification"]["changed_per_round"] == [2, 1]
+    assert report["verification"]["corrected"] == 3
+    assert report["verification"]["introduced"] == 0
+    assert report["verification"]["unchecked_by_reason"] == {"none.unsupported": 2, "route.ungrounded": 4}
+
+
+def test_independent_gain_without_changing_any_answer(compare_cli, capsys):
+    args = compare_cli(direct_misses=("sq", "sq"), wrong=("", ""))
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["independent"]["strict_gain"]
+    assert not report["paired"]["strict_gain"]
+    assert report["verification"]["checked_per_round"] == [2, 2]
+    assert report["verification"]["changed_per_round"] == [0, 0]
+    assert report["verification"]["corrected"] == 0

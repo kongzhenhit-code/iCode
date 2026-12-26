@@ -168,6 +168,8 @@ icode rsi compare --dataset ./dev.json --baseline-runs A1/scorecard.json A2/scor
 
 对照要求执行配置和数据集摘要一致，运行及会话 ID 无重复，所有记录均完整、未经重试且只使用声明式文本检查。普通评测缺少所需元数据。摘要可以检查一致性，无法证明采样独立。离线报告不选择策略，不能据此断言统计显著性。只要比较有效，即使成绩下降也返回成功。注意保护可能敏感的题号与报告。
 
+分析得分时同时查看 `verification.checked_per_round` 和 `changed_per_round`。核验器可能确认答案正确并原样保留。未识别的题目和未能完成路线提取的原因列在 `unchecked_by_reason` 中。`corrected` 统计同一份原答从失败变为通过的次数，`introduced` 统计反向变化。若没有改动任何答案，独立对照分数更高也不能归功于核验。
+
 ### 5. 运行门控优化
 
 ```bash

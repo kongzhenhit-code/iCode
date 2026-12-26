@@ -439,6 +439,12 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
             lines.append(f"{name}.gain_per_round={','.join(map(str, stats['gain_per_round']))}")
             lines.append(f"{name}.regressed={len(stats['regressed'])}")
             lines.append(f"{name}.strict_gain={str(stats['strict_gain']).lower()}")
+        coverage = report["verification"]
+        checked = sum(coverage["checked_per_round"])
+        lines.append(f"verification.checked={checked}/{report['verified']['total']}")
+        lines.append(f"verification.changed={sum(coverage['changed_per_round'])}")
+        lines.append(f"verification.corrected={coverage['corrected']}")
+        lines.append(f"verification.introduced={coverage['introduced']}")
         lines.append(f"extra_calls_per_round={','.join(map(str, report['extra_calls_per_round']))}")
         _emit(report, as_json=args.json, lines=lines)
         return 0
