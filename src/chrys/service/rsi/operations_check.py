@@ -326,16 +326,53 @@ def _orders(spec: dict[str, str], rows: list[str]) -> tuple[_Calendar, dict[str,
     return calendar, priority, remaining
 
 
-def validate_operation_table(data: dict[str, object]) -> None:
-    """Check the explicit day or priority/arrival keys without simulating the table."""
+def _parallel_cutoff(data: dict[str, object]) -> int:
+    if data.keys() != {"schema", "stations", "windows", "rows"}:
+        raise ValueError("Unexpected parallel schedule fields")
+    stations = data["stations"]
+    if type(stations) is not int or not 1 <= stations <= 8:
+        raise ValueError("Invalid station count")
+    closing = 0
+    for window in _strings(data["windows"], 12):
+        start, end = map(_minute, window.split("-"))
+        if not closing <= start < end:
+            raise ValueError("Invalid parallel working intervals")
+        closing = end
+    return closing
+
+
+def _parallel_rows(data: dict[str, object]) -> list[list[str]]:
+    """In parallel_v1, equal priority and arrival times are resolved by numeric job ID."""
+    closing = _parallel_cutoff(data)
+    jobs: dict[str, list[str]] = {}
+    for row in _strings(data["rows"], 4096):
+        cells = row.split()
+        number, arrival, priority, duration, due = cells
+        if any(str(_quantity(value)) != value for value in (number, priority, duration)):
+            raise ValueError("Expected unpadded job numbers, priorities and durations")
+        if number in jobs or duration == "0":
+            raise ValueError("Repeated job number or zero duration")
+        start = _minute(arrival)
+        if start > closing or start > _minute(due):
+            raise ValueError("Invalid job arrival or deadline")
+        jobs[number] = cells
+    return sorted(jobs.values())
+
+
+def validate_operation_table(data: dict[str, object]) -> list[list[str]]:
+    """Return comparable records only after validating the protocol's ordering keys."""
     schema = data.get("schema")
+    if schema == "parallel_v1":
+        return _parallel_rows(data)
     if not isinstance(schema, str) or schema not in ("stock_v1", "queue_v1"):
         raise ValueError("Unknown operating table")
     spec, rows = _protocol_fields(data, schema)
     if schema == "stock_v1":
         _stock_rows(rows, len(rows))
-    else:
-        _orders(spec, rows)
+        return sorted(row.split() for row in rows)
+    # Unlike parallel_v1, the preemptive queue accepts padded priorities and durations.
+    _, priority, minutes = _orders(spec, rows)
+    return [[key, str(rank), str(arrival), str(minutes[key])] for key, (rank, arrival) in sorted(priority.items())]
 
 
 def _schedule(spec: dict[str, str], rows: list[str]) -> dict[str, str]:

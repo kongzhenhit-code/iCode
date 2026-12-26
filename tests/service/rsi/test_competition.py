@@ -536,6 +536,13 @@ _QUEUE_TABLE = {
     "report": ["X", "Y"],
     "rows": ["Y 01-03 08:20 1 10", "X 01-03 08:10 2 30"],
 }
+# Simultaneous equal-priority arrivals still have a numeric tie-break in parallel_v1.
+_PARALLEL_TABLE = {
+    "schema": "parallel_v1",
+    "stations": 2,
+    "windows": ["09:00-09:04", "09:10-09:14"],
+    "rows": ["17 09:00 3 4 09:04", "6 09:00 3 9 09:14", "10 09:06 2 4 09:14"],
+}
 _SELECTION = {
     "schema": "selection_v1",
     "capacity": [3, 5],
@@ -559,6 +566,7 @@ def _compare_tables(tmp_path, monkeypatch, record, other):
         _STOCK_TABLE,
         {**_STOCK_TABLE, "rows": ["1 K:1:10 3 4", "2 - 4 3"]},
         _QUEUE_TABLE,
+        _PARALLEL_TABLE,
         _ledger(),
         _SELECTION,
     ],
@@ -570,7 +578,7 @@ def test_unordered_records_are_not_a_fresh_holdout(tmp_path, monkeypatch, record
         _compare_tables(tmp_path, monkeypatch, record, reordered)
 
 
-@pytest.mark.parametrize("record", [_STOCK_TABLE, _QUEUE_TABLE, _ledger()])
+@pytest.mark.parametrize("record", [_STOCK_TABLE, _QUEUE_TABLE, _PARALLEL_TABLE, _ledger()])
 def test_row_token_spacing_follows_protocol_split(tmp_path, monkeypatch, record):
     rows = [row.replace(" ", "\t\u3000") for row in record["rows"]]
     with pytest.raises(RsiBadRequest, match="Overlapping holdout prompts"):
@@ -582,6 +590,7 @@ def test_row_token_spacing_follows_protocol_split(tmp_path, monkeypatch, record)
     [
         (_STOCK_TABLE, "customers"),
         (_QUEUE_TABLE, "report"),
+        (_PARALLEL_TABLE, "windows"),
         (_ledger(), "customer_order"),
         (_ledger(), "actions"),
         (_SELECTION, "tie_break"),
@@ -641,3 +650,75 @@ def test_ledger_column_names_stay_bound_to_cells(tmp_path, monkeypatch, change):
             _compare_tables(tmp_path, monkeypatch, record, other)
     else:
         assert "holdout" in _compare_tables(tmp_path, monkeypatch, record, other)
+
+
+def test_preemptive_queue_uses_numeric_rank_and_minutes(tmp_path, monkeypatch):
+    other = {**_QUEUE_TABLE, "rows": ["X 01-03 08:10 0002 030", "Y 01-03 08:20 01 00010"]}
+    with pytest.raises(RsiBadRequest, match="Overlapping holdout prompts"):
+        _compare_tables(tmp_path, monkeypatch, _QUEUE_TABLE, other)
+
+
+@pytest.mark.parametrize("value", ["2 31", "1 30", "002 0000000030", "2.0 30", "\uff12 30"])
+def test_preemptive_queue_keeps_different_or_invalid_numbers(tmp_path, monkeypatch, value):
+    other = {**_QUEUE_TABLE, "rows": [f"X 01-03 08:10 {value}", "Y 01-03 08:20 1 10"]}
+    assert "holdout" in _compare_tables(tmp_path, monkeypatch, _QUEUE_TABLE, other)
+
+
+def test_parallel_jobs_at_numeric_and_time_limits_still_have_a_fixed_order(tmp_path, monkeypatch):
+    record = {
+        "schema": "parallel_v1",
+        "stations": 8,
+        "windows": ["00:00-00:01", "00:01-00:02"],
+        "rows": ["0 00:00 999999999 1 00:00", "999999999 00:02 0 999999999 23:59"],
+    }
+    with pytest.raises(RsiBadRequest, match="Overlapping holdout prompts"):
+        _compare_tables(tmp_path, monkeypatch, record, {**record, "rows": record["rows"][::-1]})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"stations": True},
+        {"stations": 0},
+        {"stations": 9},
+        {"windows": ["09:00-09:05", "09:04-09:14"]},
+        {"windows": ["09:00-09:00", "09:01-09:14"]},
+        {"windows": ["09:00-24:00"]},
+        {"windows": [f"09:{i:02}-09:{i + 1:02}" for i in range(13)]},
+        {"tie_break": "input_order"},
+        {"unfinished_late": True},
+        {"levels": ["rush", "normal"]},
+    ],
+)
+def test_custom_or_invalid_parallel_rules_do_not_authorize_reordering(tmp_path, monkeypatch, change):
+    record = {**_PARALLEL_TABLE, **change}
+    assert "holdout" in _compare_tables(tmp_path, monkeypatch, record, {**record, "rows": record["rows"][::-1]})
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "17 09:06 2 4 09:14",
+        "01 09:06 2 4 09:14",
+        "10 09:06 02 4 09:14",
+        "10 09:06 2 04 09:14",
+        "10 09:06 2 0 09:14",
+        "10 09:06 2 1000000000 09:14",
+        "10 09:06 普通 4 09:14",
+        "10 09:06 2 4 09:05",
+        "10 09:15 2 4 09:16",
+        "10 09:06 2 4 09:60",
+        "10 09:06 2 4 09:14 extra",
+        "10 09:06 2\u200b4 09:14",
+        False,
+    ],
+)
+def test_invalid_parallel_jobs_do_not_authorize_reordering(tmp_path, monkeypatch, row):
+    rows = [*_PARALLEL_TABLE["rows"][:2], row]
+    record = {**_PARALLEL_TABLE, "rows": rows}
+    assert "holdout" in _compare_tables(tmp_path, monkeypatch, record, {**record, "rows": rows[::-1]})
+
+
+def test_parallel_job_numbers_stay_bound_to_durations(tmp_path, monkeypatch):
+    rows = ["6 09:00 3 4 09:04", "17 09:00 3 9 09:14", "10 09:06 2 4 09:14"]
+    assert "holdout" in _compare_tables(tmp_path, monkeypatch, _PARALLEL_TABLE, {**_PARALLEL_TABLE, "rows": rows})

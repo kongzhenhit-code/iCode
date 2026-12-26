@@ -352,11 +352,9 @@ def _unordered_table(data: dict[str, Any], size: int) -> dict[str, Any] | None:
     if schema == "ledger_v1":
         ledger_check.validate_ledger_table(data)
         return _ledger_table(data)
-    if schema not in ("stock_v1", "queue_v1"):
+    if schema not in ("stock_v1", "queue_v1", "parallel_v1"):
         return None
-    operations_check.validate_operation_table(data)
-    # Match the parsers' whitespace tokenization. Preserve token order, case and repeated rows.
-    return {**data, "rows": sorted(row.split() for row in data["rows"])}
+    return {**data, "rows": operations_check.validate_operation_table(data)}
 
 
 def _prompt_keys(dataset: RsiDataset) -> set[tuple[str, str]]:
