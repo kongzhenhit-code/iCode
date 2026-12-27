@@ -690,3 +690,20 @@ def test_unreadable_protocol_keeps_exact_omission_report(compare_cli, capsys, mo
     monkeypatch.setattr(competition, "_unordered_table", reject_table)
     assert rsi.main([*args, "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == previous
+
+
+def test_chinese_selection_reordering_cannot_hide_loss_of_a_gain(compare_cli, capsys, monkeypatch):
+    prompts = {"s": test_competition._SELECTION_PLAIN, "t": test_competition._SELECTION_COPY, "x": "Independent"}
+    monkeypatch.setattr(test_competition, "_PROMPTS", prompts)
+    for key in "st":
+        monkeypatch.setitem(test_competition._EXPECTED, key, "BD|6|5|13")
+    args = compare_cli(direct_misses=("st",) * 3, wrong=("st",) * 3)
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    grouped = report["protocol_leave_one_out"]
+    assert (grouped["exact_prompts"], grouped["groups"]) == (3, 2)
+    for mode in ("independent", "paired"):
+        assert report[mode]["gain_per_round"] == [2, 2, 2]
+        assert report["leave_one_out"][mode]["strict_gain_count"] == 3
+        assert grouped[mode]["strict_gain_count"] == 1
+        assert grouped[mode]["strict_gain_lost"]

@@ -125,6 +125,41 @@ def parse_selection(data: object) -> _Problem:
     return _Problem(capacity, items, count, excludes, requires, groups, bonuses, tie_break)
 
 
+def _selection_instructions(lines: list[str], count: int) -> list[str]:
+    # Only strip a header after the parser has bound every column and validated every row.
+    rows = lines[-count:]
+    if any(not token.isascii() for token in " ".join(rows).split()):
+        raise ValueError("non-ASCII selection data")
+    heading = 2 if "|" in rows[0] else int("," in rows[0])
+    rules = lines[: -(count + heading)]
+    text = unicodedata.normalize("NFKC", "\n".join(rules))
+    if not 1 <= len(rules) <= 32 or re.search(r"\d\s+\d", text):
+        raise ValueError("ambiguous selection instructions")
+    # Some older parsers allow arbitrary headings. They might impose row-order constraints.
+    for clause in re.split(r"[。,:;]", "".join(text.split())):
+        if clause.startswith("选择一组") and not re.fullmatch(
+            r"选择一组(?:候选|投资|研发|采购|展会)?(?:项目|方案|展品|物品|商品|任务|产品|设备)", clause
+        ):
+            raise ValueError("ambiguous selection heading")
+    return rules
+
+
+def selection_prompt_key(prompt: str) -> str | None:
+    """Identify equivalent Chinese tables without searching for a feasible selection."""
+    if len(prompt) > 16_384 or "代号" not in prompt:
+        return None
+    lines = [line for line in prompt.splitlines() if line.strip()]
+    if not 2 <= len(lines) <= 32 + 2 + _MAX_ITEMS:
+        return None
+    try:
+        problem = parse_selection(_prose(prompt))
+        rules = _selection_instructions(lines, len(problem.items))
+    except ValueError, KeyError, TypeError, OverflowError, RecursionError:
+        return None
+    # Numeric vectors alone lose the units and the meaning of the score column.
+    return json.dumps(["selection_zh", rules, sorted(problem.items.items())], ensure_ascii=True)
+
+
 def _resource(label: str) -> str:
     return "重量" if label == "重" else label
 

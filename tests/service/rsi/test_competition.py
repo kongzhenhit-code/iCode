@@ -722,3 +722,79 @@ def test_invalid_parallel_jobs_do_not_authorize_reordering(tmp_path, monkeypatch
 def test_parallel_job_numbers_stay_bound_to_durations(tmp_path, monkeypatch):
     rows = ["6 09:00 3 4 09:04", "17 09:00 3 9 09:14", "10 09:06 2 4 09:14"]
     assert "holdout" in _compare_tables(tmp_path, monkeypatch, _PARALLEL_TABLE, {**_PARALLEL_TABLE, "rows": rows})
+
+
+_SELECTION_RULES = """总工时不超过6。总面积不超过5。每项最多选一次。每行依次为“代号 工时 面积 分”。
+A与C互斥。选D须选B。最大化总分, 同分优先总工时最少者, 再选总面积较低者, 仍同则选升序拼接后字典序最小者。
+只输出“升序代号串|总工时|总面积|总分”。
+"""
+_SELECTION_ROWS = ["A 3 3 6", "B 2 2 5", "C 4 2 6", "D 4 3 8"]
+_SELECTION_PLAIN = _SELECTION_RULES + "\n".join(_SELECTION_ROWS)
+_SELECTION_COPY = _SELECTION_RULES + "\n".join(reversed(_SELECTION_ROWS)).replace(" ", "\t")
+
+
+def _selection_holdout(tmp_path, monkeypatch, first, second):
+    monkeypatch.setattr(f"{__name__}._PROMPTS", {"s": first})
+    monkeypatch.setattr(f"{__name__}._RESERVE", {"s": second})
+    monkeypatch.setitem(_EXPECTED, "s", "BD|6|5|13")
+    dev = _runs(tmp_path, ("s", "s"), policy="operations")
+    held, cards = _runs(tmp_path, ("s", "s"), holdout=True, policy="operations")
+    return dev, held, cards
+
+
+@pytest.mark.parametrize("style", ["plain", "csv", "quoted", "markdown"])
+def test_reordered_chinese_selection_uses_available_table_grammar(tmp_path, monkeypatch, style):
+    lines = ["代号 工时 面积 分", *reversed(_SELECTION_ROWS)]
+    if style == "markdown":
+        lines.insert(1, "--- :--- ---: ---")
+        body = "\n".join("| " + row.replace(" ", " | ") + " |" for row in lines)
+    elif style == "plain":
+        body = "\n".join(lines[1:]).replace(" ", "\t")
+    elif style == "quoted":
+        body = "\n".join(",".join(f'"{v}"' for v in row.split()) for row in lines)
+    else:
+        body = "\n".join(lines).replace(" ", ",")
+    dev, held, cards = _selection_holdout(tmp_path, monkeypatch, _SELECTION_PLAIN, _SELECTION_RULES + body)
+    # The original parser only recognizes whitespace tables. A newer parser
+    # can also bind explicit column headers, without a second grammar here.
+    trace = json.loads(cards[0].with_name("cases.jsonl").read_bytes())["verification"]
+    if style == "plain" or trace["solver"] == "selection":
+        with pytest.raises(RsiBadRequest, match="Overlapping holdout prompts"):
+            compete(*dev, verified="operations", holdout_dataset=held, holdout_runs=cards)
+    else:
+        assert trace["solver"] == "none"
+        assert "holdout" in compete(*dev, verified="operations", holdout_dataset=held, holdout_runs=cards)
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        _SELECTION_COPY.replace("工时", "人日"),
+        _SELECTION_COPY.replace("分", "收益"),
+        _SELECTION_COPY.replace("A与C互斥。", ""),
+        _SELECTION_COPY.replace("D须选B", "B须选D"),
+        _SELECTION_COPY.replace("总面积不超过5", "总面积不超过6"),
+        _SELECTION_COPY.replace("A\t3\t3", "A\t2\t3"),
+        _SELECTION_COPY.replace("工时 面积", "面积 工时").replace("总工时|总面积", "总面积|总工时"),
+        _SELECTION_COPY.replace("B\t2", "A\t2"),
+        _SELECTION_COPY + "\n必须选第一项。",
+        " " * 16_384 + _SELECTION_COPY,
+    ],
+)
+def test_chinese_selection_preserves_units_constraints_and_numbers(tmp_path, monkeypatch, other):
+    dev, held, cards = _selection_holdout(tmp_path, monkeypatch, _SELECTION_PLAIN, other)
+    assert "holdout" in compete(*dev, verified="operations", holdout_dataset=held, holdout_runs=cards)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("总工时不超过6", "总工时不超过6 0"),
+        ("总工时不超过6", "选择一组首行优先项目。总工时不超过6"),
+        ("A与C互斥。", "优先选择第一行。"),
+    ],
+)
+def test_ambiguous_selection_rules_keep_their_row_order(tmp_path, monkeypatch, old, new):
+    first, second = (text.replace(old, new) for text in (_SELECTION_PLAIN, _SELECTION_COPY))
+    dev, held, cards = _selection_holdout(tmp_path, monkeypatch, first, second)
+    assert "holdout" in compete(*dev, verified="operations", holdout_dataset=held, holdout_runs=cards)

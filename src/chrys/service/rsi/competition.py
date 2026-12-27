@@ -360,7 +360,9 @@ def _unordered_table(data: dict[str, Any], size: int) -> dict[str, Any] | None:
 def _protocol_keys(prompt: str, *, include_object: bool) -> tuple[str | None, str | None]:
     """Keep the broad holdout object key separate from the validated table key."""
     if not prompt.lstrip().startswith("{"):
-        return None, None
+        from chrys.service.rsi.selection_check import selection_prompt_key
+
+        return None, selection_prompt_key(prompt)
     raw = None
     try:
         data = json.loads(
