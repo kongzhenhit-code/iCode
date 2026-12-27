@@ -231,7 +231,7 @@ def _validate_layout(
         raise ValueError("conflicting selection score names")
 
 
-def _prose(prompt: str, *, legacy: bool) -> dict[str, object]:
+def _prose(prompt: str, *, legacy: bool = False) -> dict[str, object]:
     instructions, names, rows = _table_lines(prompt, legacy=legacy)
     items = _item_rows(rows)
     header = "".join(instructions.split())

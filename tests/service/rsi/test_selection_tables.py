@@ -119,3 +119,13 @@ async def test_ambiguous_selection_tables_keep_original(old, new):
 async def test_invalid_markdown_keeps_original(old, new):
     assert old in _markdown()
     assert (await _choose(_RULES + _markdown().replace(old, new)))[0] == _DRAFT
+
+
+@pytest.mark.parametrize("table", [_CSV, _markdown()])
+def test_selection_input_parser_defaults_to_current_rules_without_changing_replay(table):
+    from chrys.service.rsi import selection_check
+
+    prompt = _RULES + table
+    assert selection_check._prose(prompt) == selection_check._prose(prompt, legacy=False)
+    with pytest.raises(ValueError):
+        selection_check._prose(prompt, legacy=True)
