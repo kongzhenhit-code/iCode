@@ -646,6 +646,37 @@ async def test_search_filters_rows_and_highlights_matches(theme: str) -> None:
 
 
 @pytest.mark.asyncio
+async def test_fullwidth_search_highlights_the_original_title_and_prompt_text() -> None:
+    from textual.widgets import Input
+
+    wide = "\uff21\uff0b\uff3b\uff12\uff3d"
+    query = "a+\uff3b2]"
+    store = FakeSessionStore(3)
+    store.sessions[1].title = "初稿 " + wide + " A+[2]"
+    prompt = store.sessions[0]
+    assert isinstance(prompt, ChatSessionMeta)
+    prompt.user_prompt_search_text = "请核对 " + wide
+    screen = SessionsScreen(store)
+
+    async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
+        await pilot.app.push_screen(screen)
+        table = screen.query_one("#sessions", _SessionTable)
+        await wait_for_row_count(table, pilot, 3)
+        screen.query_one("#search", Input).value = query
+        await wait_for(lambda: screen._shown_query == query, pilot=pilot, description="search results are visible")
+        assert screen._session_ids == ["session-1", "session-0"]
+        style = screen._match_style()
+
+        def highlighted(text: Text) -> list[str]:
+            return [text.plain[span.start : span.end] for span in text.spans if span.style == style]
+
+        title = table.get_row_at(0)[1]
+        assert title.plain == store.sessions[1].title
+        assert highlighted(title) == [wide, "A+[2]"]
+        assert highlighted(screen._row_tooltip(screen._rows[1])) == [wide]
+
+
+@pytest.mark.asyncio
 async def test_search_highlights_the_query_only_where_it_searches() -> None:
     from textual.widgets import Input
 
