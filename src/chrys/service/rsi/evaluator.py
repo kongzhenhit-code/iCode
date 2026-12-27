@@ -467,7 +467,9 @@ def _write_artifacts(result: EvalSuiteResult, dataset: RsiDataset) -> None:
     card = result.to_scorecard()
     # A baseline or failed-only verification run can carry evidence
     # without a final verifier decision. A zero call count is still evidence.
-    evidence = not {"reference_execution_sha256", "verification_extra_calls", "session_usage"}.isdisjoint(card)
+    evidence = not {"reference_execution_sha256", "verification_extra_calls", "session_usage", "model_http"}.isdisjoint(
+        card
+    )
     if evidence or any(r.verification for r in result.records):
         cases = json.dumps([c.raw for c in dataset.cases], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
         card["dataset_sha256"] = hashlib.sha256(cases.encode("utf-8")).hexdigest()
