@@ -22,7 +22,7 @@ from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.util.session_ids import session_id_key, session_short_id
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from chrys.service.state.session_listing import SessionListingEntry
     from chrys.service.state.store import ChatSessionMeta, SessionMeta, WorkflowSessionMeta
@@ -317,6 +317,26 @@ def _search_text(text: str, query_norm: str) -> str:
     return lowered
 
 
+def search_spans(text: str, query: str) -> Iterator[tuple[int, int]]:
+    """Find non-overlapping highlights using the exact search comparison."""
+    needle = normalize_query(query)
+    if not needle:
+        return
+    compared = _search_text(text, needle)
+    # Lowercase the full string for contextual casing (e.g. Greek sigma).
+    # Only displayed values need an offset map, and only if casing expanded.
+    offsets = None
+    if len(compared) != len(text):
+        offsets = [i for i, char in enumerate(text) for _ in char.lower()]
+    start = 0
+    while (index := compared.find(needle, start)) >= 0:
+        start = index + len(needle)
+        if offsets is None:
+            yield index, start
+        else:
+            yield offsets[index], offsets[start - 1] + 1
+
+
 def _matches_cells(cells: dict[str, str], query_norm: str) -> bool:
     """Search the strings of the visible columns selected for matching.
 
@@ -537,7 +557,8 @@ def _row_match(cells: dict[str, str], query_norm: str, prompt: str) -> tuple[boo
         match_end = _source_index(prompt, index + len(query_norm) - 1) + 1
     start = max(0, match_start - _PROMPT_SNIPPET_CONTEXT)
     end = min(len(prompt), match_end + _PROMPT_SNIPPET_CONTEXT)
-    snippet = " ".join(prompt[start:end].split())
+    # Flatten line boundaries, but keep repeated spaces inside literal hits.
+    snippet = " ".join(line.strip() for line in prompt[start:end].splitlines() if line.strip())
     prefix = "…" if start > 0 else ""
     suffix = "…" if end < len(prompt) else ""
     return True, f"{prefix}{snippet}{suffix}"
