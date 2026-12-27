@@ -267,6 +267,12 @@ In `session_usage`, check `observed_attempts` and `missing_attempts` before comp
 
 These counters cover calls reported to the case session, including any child calls it recorded. Separate route extraction and proposal calls are outside that session. A provider may omit usage for some calls. An optimization scorecard covers its selected case records only. Use provider records for billing.
 
+### Check model HTTP traffic
+
+One case attempt can involve several model requests. In `cases.jsonl`, `model_http_attempts` lists the counts for each attempt in order, including a failed first run. `prepared` counts requests prepared by the model client, including SDK retries, redirects and polls. `headers_received` counts responses with headers, including HTTP errors. A request can time out without reaching the provider. Receiving headers does not establish that a response finished.
+
+The counts cover observed model traffic during the case run, including route extraction. They exclude separate optimizer proposals. An unobserved attempt has a `null` slot. Rows and suites with no observations omit the corresponding field, as do older runs. In `scorecard.json`, `model_http` sums both counters and reports `observed_attempts` and `missing_attempts`. Use the counts to investigate repeated requests. Multiple requests can also reflect normal tool use. Only the provider can confirm charges.
+
 ### Count extraction attempts across retries
 
 Read `verification_extra_calls` in each scorecard to count how often the verifier invoked route extraction, including failed attempts. For example, a timeout followed by a successful extraction costs two attempts. The judged answer still has `verification.extra_calls = 1`. A failed run may have no judged answer.

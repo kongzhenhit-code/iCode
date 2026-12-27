@@ -28,6 +28,7 @@ from chrys.service.rsi.script_judge import JudgeResult, judge_case
 from chrys.service.rsi.workdir_seed import materialize_workdir
 
 if typing.TYPE_CHECKING:
+    from chrys.service.llm.request_tracking import ModelHttpCounts
     from chrys.service.rsi.case_runner import SessionUsage
 
 EventSink = Callable[[EngineEvent], Awaitable[None]]
@@ -58,10 +59,24 @@ def _verification_attempts(first: CaseRunResult | None, run: CaseRunResult) -> t
     )
 
 
-def _session_evidence(attempts: tuple[SessionUsage | None, ...]) -> dict[str, Any]:
+def _attempt_evidence(key: str, attempts: tuple[SessionUsage | ModelHttpCounts | None, ...]) -> dict[str, Any]:
     if not any(attempts):
         return {}
-    return {"session_usage_attempts": [dataclasses.asdict(item) if item is not None else None for item in attempts]}
+    return {key: [dataclasses.asdict(item) if item is not None else None for item in attempts]}
+
+
+def _http_totals(records: tuple[CaseEvalRecord, ...]) -> dict[str, dict[str, int]]:
+    observed = [item for record in records for item in record.model_http_attempts if item is not None]
+    if not observed:
+        return {}
+    return {
+        "model_http": {
+            "observed_attempts": len(observed),
+            "missing_attempts": sum(record.attempts for record in records) - len(observed),
+            "prepared": sum(item.prepared for item in observed),
+            "headers_received": sum(item.headers_received for item in observed),
+        }
+    }
 
 
 def _session_totals(records: tuple[CaseEvalRecord, ...]) -> dict[str, dict[str, int | None]]:
@@ -114,6 +129,7 @@ class CaseEvalRecord:
     verification: Verification | None = None
     verification_attempts: tuple[_VerificationAttempt | None, ...] = ()
     session_usage_attempts: tuple[SessionUsage | None, ...] = ()
+    model_http_attempts: tuple[ModelHttpCounts | None, ...] = ()
 
     @property
     def errored(self) -> bool:
@@ -131,7 +147,8 @@ class CaseEvalRecord:
             "error": self.error,
             "workdir": self.workdir,
             "session_id": self.session_id,
-            **_session_evidence(self.session_usage_attempts),
+            **_attempt_evidence("session_usage_attempts", self.session_usage_attempts),
+            **_attempt_evidence("model_http_attempts", self.model_http_attempts),
             **(
                 {
                     "verification_attempts": [
@@ -184,6 +201,7 @@ class EvalSuiteResult:
             "solved_threshold": 1.0,
             **({"verification_extra_calls": sum(calls)} if calls else {}),
             **_session_totals(self.records),
+            **_http_totals(self.records),
             "cases": [
                 {
                     "case_id": record.case_id,
@@ -287,6 +305,7 @@ class ScriptBasedEvaluator:
                     inputs=inputs,
                     guard_inputs=guard_inputs,
                     first=first,
+                    previous_http=record.model_http_attempts,
                 )
             records.append(record)
             node_ref = f"case-{case.case_id}"
@@ -340,11 +359,16 @@ class ScriptBasedEvaluator:
         inputs: JudgeInputs,
         guard_inputs: bool,
         first: CaseRunResult | None = None,
+        previous_http: tuple[ModelHttpCounts | None, ...] = (),
     ) -> tuple[CaseRunResult, CaseEvalRecord]:
         """Run and judge *case* in a new temporary folder, then keep that folder in *keep_in*."""
+        from chrys.service.llm.request_tracking import observe_model_http
+
         scratch = Path(tempfile.mkdtemp(prefix="icode-rsi-case-"))
         try:
-            run = await self._run_case(case, scratch / case.case_id, dataset_dir=dataset_dir)
+            with observe_model_http() as counter:
+                run = await self._run_case(case, scratch / case.case_id, dataset_dir=dataset_dir)
+            http = counter.snapshot()
             record = _settle(case, run, inputs=inputs, guard_inputs=guard_inputs, first=first)
         finally:
             kept = _keep_case_folder(scratch, keep_in, case.case_id)
@@ -354,6 +378,7 @@ class ScriptBasedEvaluator:
             workdir=str(kept),
             verification_attempts=_verification_attempts(first, run),
             session_usage_attempts=usage,
+            model_http_attempts=(*previous_http, http),
         )
 
     async def _run_case(self, case: RsiCase, workdir: Path, *, dataset_dir: Path) -> CaseRunResult:
@@ -517,7 +542,9 @@ def _write_artifacts(result: EvalSuiteResult, dataset: RsiDataset) -> None:
     card = result.to_scorecard()
     # A baseline or failed-only verification run can carry evidence
     # without a final verifier decision. A zero call count is still evidence.
-    evidence = not {"reference_execution_sha256", "verification_extra_calls", "session_usage"}.isdisjoint(card)
+    evidence = not {"reference_execution_sha256", "verification_extra_calls", "session_usage", "model_http"}.isdisjoint(
+        card
+    )
     if evidence or any(r.verification for r in result.records):
         cases = json.dumps([c.raw for c in dataset.cases], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
         card["dataset_sha256"] = hashlib.sha256(cases.encode("utf-8")).hexdigest()

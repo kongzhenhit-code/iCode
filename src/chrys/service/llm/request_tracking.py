@@ -32,7 +32,39 @@ REQUEST_ATTEMPT_ID_EXTENSION = "chrys_request_attempt_id"
 REQUEST_ATTEMPT_ID_METADATA = "_chrys_request_attempt_id"
 _PROVIDER_REQUEST_ID_METADATA = "provider_request_id"
 _CONTEXT_EXTENSION = "chrys_request_trajectory_context"
+_HTTP_COUNTER_EXTENSION = "chrys_model_http_counter"
 _CURRENT: ContextVar[RequestTracking | None] = ContextVar("chrys_wire_request_tracking", default=None)
+_MODEL_HTTP: ContextVar[ModelHttpCounter | None] = ContextVar("chrys_model_http_counter", default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class ModelHttpCounts:
+    """Observed model HTTP events. Neither event establishes delivery or billing."""
+
+    prepared: int
+    headers_received: int
+
+
+@dataclass(slots=True)
+class ModelHttpCounter:
+    """Shared by child tasks inside one observation scope."""
+
+    prepared: int = 0
+    headers_received: int = 0
+
+    def snapshot(self) -> ModelHttpCounts | None:
+        return ModelHttpCounts(self.prepared, self.headers_received) if self.prepared else None
+
+
+@contextmanager
+def observe_model_http() -> Generator[ModelHttpCounter]:
+    """Count only HTTP requests bound to a model acquisition in this scope."""
+    counter = ModelHttpCounter()
+    token = _MODEL_HTTP.set(counter)
+    try:
+        yield counter
+    finally:
+        _MODEL_HTTP.reset(token)
 
 
 @dataclass
@@ -83,9 +115,13 @@ def build_request_tracking_hooks() -> dict[str, list[Callable[..., Any]]]:
         context = tracking.context if tracking is not None else None
         # Redirects copy extensions: always replace the previous hop's scope.
         request.extensions[_CONTEXT_EXTENSION] = context
+        request.extensions.pop(_HTTP_COUNTER_EXTENSION, None)
         if tracking is not None:
             tracking.request_attempt_id = attempt_id
             tracking.provider_request_id = None
+            if (counter := _MODEL_HTTP.get()) is not None:
+                counter.prepared += 1
+                request.extensions[_HTTP_COUNTER_EXTENSION] = counter
         if context is not None:
             context.sink.emit_soon(
                 context.draft(
@@ -105,6 +141,11 @@ def build_request_tracking_hooks() -> dict[str, list[Callable[..., Any]]]:
         tracking = _CURRENT.get()
         if tracking is not None and tracking.request_attempt_id == attempt_id:
             tracking.provider_request_id = provider_id
+        # Only the latest attempt owns the provider ID. Every prepared request
+        # can receive headers, even after another request has taken its place.
+        counter = response.request.extensions.pop(_HTTP_COUNTER_EXTENSION, None)
+        if isinstance(counter, ModelHttpCounter):
+            counter.headers_received += 1
         context = response.request.extensions.get(_CONTEXT_EXTENSION)
         if isinstance(context, TrajectoryContext):
             facts: dict[str, Any] = {"request_attempt_id": attempt_id, "status_code": response.status_code}
