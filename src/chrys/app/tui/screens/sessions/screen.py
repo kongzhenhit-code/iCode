@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
@@ -51,12 +50,12 @@ from chrys.app.tui.screens.sessions.presenter import (
     build_workflow_rows,
     column_by_key,
     directory_display,
-    fold_search_width,
     fork_anchors,
     format_tokens,
     last_interaction_display,
     profile_display,
     rank_search_matches,
+    search_spans,
     surface_label,
     workflow_status_labels,
 )
@@ -297,9 +296,8 @@ def _notify_deleted(notify: Callable[[], None], deletion: asyncio.Future[None]) 
 
 def _highlight_matches(value: Text, query: str, style: Style, *, start: int = 0) -> None:
     """Mark literal matches on the original cell or the value portion of a tooltip."""
-    pattern = re.compile(re.escape(fold_search_width(query)), re.IGNORECASE)
-    for match in pattern.finditer(fold_search_width(value.plain), start):
-        value.stylize(style, match.start(), match.end())
+    for left, right in search_spans(value.plain[start:], query):
+        value.stylize(style, start + left, start + right)
 
 
 def _next_cursor_row_after_delete(deleted_row: int, remaining_count: int) -> int | None:

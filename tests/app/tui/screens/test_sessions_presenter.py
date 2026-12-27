@@ -501,6 +501,12 @@ class TestHiddenPromptTier:
         rows = build_session_rows(sessions, query="kernel")
         assert _ids(rows) == ["anchor-root", "fork", "prompt-root"]
 
+    def test_workflow_snippet_keeps_spaces_that_were_part_of_a_literal_hit(self) -> None:
+        flow = _workflow("job", input_text="first line\r\n  build  \uff14\uff12\n\nnext step")
+        (row,) = build_workflow_rows([flow], query="build  42")
+        assert row.prompt_only
+        assert row.prompt_snippet == "first line build  \uff14\uff12 next step"
+
     def test_snippet_elides_long_prompt_context(self) -> None:
         prompt = "x" * 100 + " kernel " + "y" * 100
         rows = build_session_rows([_meta("aaa", title=prompt, generated_title="短标题")], query="kernel")

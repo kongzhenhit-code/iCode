@@ -22,6 +22,7 @@ from chrys.app.tui.i18n import LocaleController
 from chrys.app.tui.screens.sessions.presenter import format_size
 from chrys.app.tui.screens.sessions.screen import (
     SessionsScreen,
+    _highlight_matches,
     _next_cursor_row_after_delete,
     _next_session_id_after_delete,
     _SessionTable,
@@ -643,6 +644,23 @@ async def test_search_filters_rows_and_highlights_matches(theme: str) -> None:
 
         screen.query_one("#search", Input).value = ""
         await wait_for_row_count(table, pilot, 5)
+
+
+@pytest.mark.parametrize(
+    ("source", "query", "expected"),
+    [
+        ("İ / İ", "\uff49\u0307", ["İ", "İ"]),
+        ("İı i", "i", ["İ", "i"]),
+        ("AΣ AΣA", "a\u03c3", ["AΣ"]),
+        ("build  \uff14\uff12", "build  42", ["build  \uff14\uff12"]),
+    ],
+)
+def test_highlights_match_search_casing_and_original_offsets(source: str, query: str, expected: list[str]) -> None:
+    prefix = f"{query}: "
+    text = Text(prefix + source)
+    _highlight_matches(text, query, Style(bold=True), start=len(prefix))
+    assert [text.plain[span.start : span.end] for span in text.spans] == expected
+    assert all(span.start >= len(prefix) for span in text.spans)
 
 
 @pytest.mark.asyncio
