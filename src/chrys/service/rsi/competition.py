@@ -16,7 +16,7 @@ from typing import Any
 from chrys.service.rsi.dataset import RsiCase, RsiDataset, parse_dataset
 from chrys.service.rsi.errors import RsiBadRequest, RsiDatasetInvalid
 from chrys.service.rsi.route_check import solve_route, validate_route_source
-from chrys.service.rsi.scorecard_usage import RoundUsage, read_usage, usage_report
+from chrys.service.rsi.scorecard_usage import RoundUsage, http_budget_report, read_usage, usage_report
 from chrys.service.rsi.script_judge import response_findings
 from chrys.service.rsi.verified import OPERATIONS, route_candidate
 
@@ -433,6 +433,7 @@ def compete(
     holdout_dataset: Path | None = None,
     holdout_runs: list[Path] | None = None,
     max_extra_calls_per_round: int | None = None,
+    max_model_http_per_case: int | None = None,
     verified: str = "all",
 ) -> dict[str, Any]:
     """Select on development drafts, then optionally confirm that one policy on fresh drafts."""
@@ -480,10 +481,19 @@ def compete(
     if budget is not None:
         result["max_extra_calls_per_round"] = budget
     if holdout_dataset is None or holdout_runs is None:
+        result.update(http_budget_report(max_model_http_per_case, development=batch.verified_usage))
         return result
 
     # Never rank the holdout. Only the development choice can displace direct.
     held, checks, held_bound = _load(holdout_dataset, holdout_runs, batch, require_bound=True, development=dataset)
+    # Both datasets share the same batch so run and session IDs cannot be reused.
+    result.update(
+        http_budget_report(
+            max_model_http_per_case,
+            development=batch.verified_usage[: len(rounds)],
+            holdout=batch.verified_usage[len(rounds) :],
+        )
+    )
     compared = {"direct": _measure("direct", checks, consistency=True, budget=budget)}
     if selected == "direct":
         status, reasons = "no_candidate", ["no_eligible_development_policy"]
@@ -709,7 +719,13 @@ def _verification_summary(
     return coverage, attribution
 
 
-def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: list[Path]) -> dict[str, Any]:
+def compare_runs(
+    dataset_path: Path,
+    baseline_runs: list[Path],
+    verified_runs: list[Path],
+    *,
+    max_model_http_per_case: int | None = None,
+) -> dict[str, Any]:
     """Report independent and same-draft results in caller-specified order without ranking policies."""
     _require(
         len(baseline_runs) == len(verified_runs) >= 2,
@@ -726,6 +742,7 @@ def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: l
     except OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, re.error:
         raise RsiBadRequest("Invalid comparison dataset, scorecard or case record") from None
 
+    http = http_budget_report(max_model_http_per_case, baseline=batch.baseline_usage, verified=batch.verified_usage)
     drafts = [{key: row.passed["direct"] for key, row in run.items()} for run in runs]
     verified = [{key: row.passed[policy] for key, row in run.items()} for run in runs]
     coverage, attribution = _verification_summary(runs, baseline, policy)
@@ -739,6 +756,7 @@ def compare_runs(dataset_path: Path, baseline_runs: list[Path], verified_runs: l
         **({"verifier_revision": batch.revision} if batch.revision is not None else {}),
         "rounds": len(runs),
         "cases_per_round": dataset.sample_count,
+        **http,
         **usage_report(batch.baseline_usage, batch.verified_usage, dataset.sample_count),
         "baseline": direct_totals,
         "draft": _totals(drafts),

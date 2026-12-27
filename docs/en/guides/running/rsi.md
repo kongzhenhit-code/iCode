@@ -180,7 +180,17 @@ If any run records session usage, `compare` adds `session_usage.baseline` and `s
 
 `session_usage.input_pairs_per_round` matches case IDs within each pair of rounds. `comparable` counts pairs with positive input counts on both sides. `different` counts unequal values among them, even when round totals agree. `unknown` counts the remaining pairs, including zero inputs that may indicate a missing breakdown. Token counts alone cannot establish whether model inputs were identical.
 
-`compare` and `compete` validate any usage claims against the digest-bound single-attempt records, including holdout runs. Inconsistent evidence is rejected. Usage does not affect scores or rankings. Reports keep their original format if no run includes usage.
+If any run records model HTTP activity, `model_http.baseline` and `model_http.verified` show each round’s `observed_attempts` and `missing_attempts`. The subtotals count requests prepared by the client (`prepared`) and responses with headers (`headers_received`), including HTTP errors. A round with no observations shows `null` (`unknown` in text) for both. Zero headers after a recorded request is a measured zero.
+
+`model_http.pairs_per_round` counts case IDs observed on both sides (`comparable`) and all remaining IDs (`unknown`). Among comparable pairs, `different_prepared` and `different_headers_received` count cases with unequal values, even when the round totals match. A single case attempt can involve several model calls, redirects or retries. These counts cannot establish retry counts, completed responses or charges.
+
+`compare` and `compete` validate any usage claims against the digest-bound single-attempt records, including holdout runs. Inconsistent evidence is rejected. Usage does not affect scores or rankings. By default, reports keep their original format if no run includes usage.
+
+You can repeat `--baseline-runs`, `--verified-runs`, `--runs` and `--holdout-runs`. Each flag collects all its paths in the order supplied. For example, `--runs A --runs B C` means `--runs A B C`. Every round counts, and duplicate runs are rejected.
+
+To require complete HTTP evidence, add `--max-model-http-per-case N` to `compare` or `compete`. Use a positive integer. For example, `--max-model-http-per-case 3` accepts up to three prepared requests per case in every round, including those without response headers. The check covers both direct and verified runs in `compare`, and development and any holdout runs in `compete`. A missing observation or a single case over the limit rejects the entire report. No case is dropped and no alternative policy is selected.
+
+A successful report shows the limit (`max_model_http_per_case`) and the highest recorded count for one case in one round (`peak_model_http_per_case`). This offline check cannot stop live requests or prevent charges.
 
 `pairing_sensitivity` checks whether the order of independent runs matters. For each possible one-to-one pairing, consider its smallest round gain. `worst_gain_lower_bound` and `worst_gain_upper_bound` give the lowest and highest such values. For example, with A passing 2 and 3 cases and B passing 3 and 4, the observed gains are +1 and +1. The bounds are 0 and 1, so another order can produce a tie.
 

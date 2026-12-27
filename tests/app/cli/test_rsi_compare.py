@@ -537,24 +537,130 @@ def test_session_usage_rejects_matching_negative_counts_and_stale_digest(compare
     assert not capsys.readouterr().out
 
 
+def _http_evidence(path, counts=((1, 0), None, None, None)):
+    """Attach synthetic request-hook observations to real single-attempt evaluator output."""
+    card = json.loads(path.read_bytes())
+    rows = [json.loads(line) for line in path.with_name("cases.jsonl").read_bytes().splitlines()]
+    observed = [pair for pair in counts if pair is not None]
+    for row, pair in zip(rows, counts, strict=True):
+        if pair is not None:
+            row["model_http_attempts"] = [{"prepared": pair[0], "headers_received": pair[1]}]
+    card["model_http"] = {
+        "observed_attempts": len(observed),
+        "missing_attempts": len(rows) - len(observed),
+        "prepared": sum(pair[0] for pair in observed),
+        "headers_received": sum(pair[1] for pair in observed),
+    }
+    _write(path, card, rows)
+    return card, rows
+
+
+@pytest.mark.parametrize("meter_session", [True, False])
+def test_model_http_compares_by_case_without_counting_drafts_twice(compare_cli, capsys, meter_session):
+    args = compare_cli("all")
+    if meter_session:
+        _meter(Path(args[4]))
+    assert rsi.main([*args, "--json"]) == 0
+    original = json.loads(capsys.readouterr().out)
+    assert "model_http" not in original
+    _http_evidence(Path(args[4]), ((3, 1), (1, 1), (1, 0), None))
+    path = Path(args[-2])
+    card, rows = _http_evidence(path, ((1, 1), (3, 0), (1, 1), None))
+    _write(path, card, rows[::-1])
+    _http_evidence(Path(args[-1]), ((2, 0), None, None, None))
+    assert rsi.main([*args, "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    totals = {"observed_attempts": 3, "missing_attempts": 1, "prepared": 5, "headers_received": 2}
+    assert result.pop("model_http") == {
+        "baseline": [
+            totals,
+            {"observed_attempts": 0, "missing_attempts": 4, "prepared": None, "headers_received": None},
+        ],
+        "verified": [totals, {"observed_attempts": 1, "missing_attempts": 3, "prepared": 2, "headers_received": 0}],
+        "pairs_per_round": [
+            {"comparable": 3, "unknown": 1, "different_prepared": 2, "different_headers_received": 2},
+            {"comparable": 0, "unknown": 4, "different_prepared": 0, "different_headers_received": 0},
+        ],
+    }
+    assert result == original
+    assert rsi.main(args) == 0
+    text = capsys.readouterr().out
+    assert "model_http.baseline.prepared=5,unknown" in text
+    assert "model_http.verified.headers_received=2,0" in text
+    assert "model_http.pairs_per_round.different_prepared=2,0" in text
+
+
+@pytest.mark.parametrize("pair", [(0, 0), (1, -1), (1, 2), (True, 0), (1, False), (1.0, 0)])
+def test_model_http_rejects_invalid_observations_even_if_totals_agree(compare_cli, capsys, pair):
+    args = compare_cli()
+    _http_evidence(Path(args[4]), (pair, None, None, None))
+    assert rsi.main([*args, "--json"]) == 1
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("location", "key", "value"),
+    [
+        ("row", "model_http_attempts", ...),
+        ("row", "model_http_attempts", [None]),
+        ("row", "model_http_attempts", [None, None]),
+        ("row", "model_http", {}),
+        ("card", "model_http", ...),
+        ("card", "model_http", None),
+        ("card", "model_http_attempts", []),
+        ("case_summary", "model_http", {}),
+        ("total", "headers_received", False),
+        ("total", "observed_attempts", 1.0),
+        ("total", "missing_attempts", 1),
+        ("total", "unexpected", 0),
+        ("attempt", "headers_received", ...),
+        ("attempt", "prepared", 2),
+        ("attempt", "unexpected", 0),
+    ],
+)
+def test_model_http_rejects_inconsistent_claims_after_rehash(compare_cli, capsys, location, key, value):
+    args = compare_cli()
+    path = Path(args[-1])
+    card, rows = _http_evidence(path)
+    target = {
+        "row": rows[0],
+        "card": card,
+        "case_summary": card["cases"][0],
+        "total": card["model_http"],
+        "attempt": rows[0]["model_http_attempts"][0],
+    }[location]
+    if value is ...:
+        del target[key]
+    else:
+        target[key] = value
+    _write(path, card, rows)
+    assert rsi.main([*args, "--json"]) == 1
+    assert not capsys.readouterr().out
+
+
 @pytest.mark.parametrize("holdout", [False, True])
-def test_compete_checks_usage_without_changing_selection(tmp_path, holdout):
+@pytest.mark.parametrize(
+    ("attach", "field", "counter"),
+    [(_meter, "session_usage", "input_tokens"), (_http_evidence, "model_http", "prepared")],
+)
+def test_compete_checks_usage_without_changing_selection(tmp_path, holdout, attach, field, counter):
     dev, cards = _runs(tmp_path)
     held, runs = _runs(tmp_path, holdout=True) if holdout else (None, None)
     path = (runs or cards)[0]
     original = compete(dev, cards, holdout_dataset=held, holdout_runs=runs)
-    card, rows = _meter(path)
+    card, rows = attach(path)
     assert compete(dev, cards, holdout_dataset=held, holdout_runs=runs) == original
-    card["session_usage"]["input_tokens"] = False
+    card[field][counter] = False
     _write(path, card, rows)
     with pytest.raises(RsiBadRequest):
         compete(dev, cards, holdout_dataset=held, holdout_runs=runs)
 
 
-def test_compete_rejects_unbound_usage_even_on_legacy_batches(tmp_path):
+@pytest.mark.parametrize("attach", [_meter, _http_evidence])
+def test_compete_rejects_unbound_usage_even_on_legacy_batches(tmp_path, attach):
     dev, cards = _runs(tmp_path)
     for path in cards:
-        card, _ = _meter(path)
+        card, _ = attach(path)
         del card["dataset_sha256"], card["cases_sha256"]
         path.write_text(json.dumps(card), encoding="utf-8")
     with pytest.raises(RsiBadRequest):
@@ -707,3 +813,122 @@ def test_chinese_selection_reordering_cannot_hide_loss_of_a_gain(compare_cli, ca
         assert report["leave_one_out"][mode]["strict_gain_count"] == 3
         assert grouped[mode]["strict_gain_count"] == 1
         assert grouped[mode]["strict_gain_lost"]
+
+
+def _http_groups(command, compare_cli, tmp_path):
+    if command == "compare":
+        args = compare_cli()
+        return args, {"baseline": list(map(Path, args[4:6])), "verified": list(map(Path, args[-2:]))}
+    dev, cards = _runs(tmp_path)
+    held, runs = _runs(tmp_path, holdout=True)
+    args = ["compete", "--dataset", str(dev), "--runs", *map(str, cards), "--max-extra-calls-per-round", "0"]
+    args.extend(["--holdout-dataset", str(held), "--holdout-runs", *map(str, runs)])
+    return args, {"development": cards, "holdout": runs}
+
+
+@pytest.mark.parametrize("command", ["compare", "compete"])
+def test_model_http_limit_preserves_the_complete_report(compare_cli, tmp_path, capsys, command):
+    args, groups = _http_groups(command, compare_cli, tmp_path)
+    for paths in groups.values():
+        for path in paths:
+            _http_evidence(path, ((1, 0), (2, 1), (3, 0), (1, 1)))
+    assert rsi.main([*args, "--json"]) == 0
+    original = json.loads(capsys.readouterr().out)
+    assert "max_model_http_per_case" not in original and "peak_model_http_per_case" not in original
+    assert rsi.main([*args, "--max-model-http-per-case", "3", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == {**original, "max_model_http_per_case": 3, "peak_model_http_per_case": 3}
+    assert rsi.main([*args, "--max-model-http-per-case", "4"]) == 0
+    text = capsys.readouterr().out
+    assert "max_model_http_per_case=4" in text and "peak_model_http_per_case=3" in text
+
+
+@pytest.mark.parametrize("group", ["baseline", "verified", "development", "holdout"])
+def test_model_http_limit_checks_every_case_and_round(compare_cli, tmp_path, capsys, group):
+    command = "compare" if group in {"baseline", "verified"} else "compete"
+    args, groups = _http_groups(command, compare_cli, tmp_path)
+    limited = [*args, "--max-model-http-per-case", "2", "--json"]
+    for paths in groups.values():
+        for path in paths:
+            if path != groups[group][-1]:
+                _http_evidence(path, ((2, 1),) * 4)
+    target = groups[group][-1]
+    # No record, partial coverage, then an overrun despite the same round total as the other runs.
+    for counts, reason in [
+        (None, "missing"),
+        (((2, 1), None, (2, 1), (2, 1)), "missing"),
+        (((1, 0), (2, 1), (3, 0), (2, 1)), "exceeds"),
+    ]:
+        if counts is not None:
+            _http_evidence(target, counts)
+        assert rsi.main(limited) == 1
+        capture = capsys.readouterr()
+        assert not capture.out and _PRIVATE not in capture.err
+        assert f"{group} round 2" in capture.err and reason in capture.err
+
+
+def test_model_http_limit_validates_all_evidence_before_enforcing_budget(compare_cli, tmp_path):
+    dev, cards = _runs(tmp_path)
+    held, runs = _runs(tmp_path, holdout=True)
+    for path in [*cards, runs[0]]:
+        _http_evidence(path, ((2, 0),) * 4)
+    with pytest.raises(RsiBadRequest, match="development round 1"):
+        compete(dev, cards, max_model_http_per_case=1)
+    with pytest.raises(RsiBadRequest, match=r"holdout round 2.*missing"):
+        compete(dev, cards, holdout_dataset=held, holdout_runs=runs, max_model_http_per_case=1)
+    card, _ = _http_evidence(runs[-1], ((2, 0),) * 4)
+    card["model_http"]["prepared"] = 4
+    runs[-1].write_text(json.dumps(card), encoding="utf-8")
+    with pytest.raises(RsiBadRequest, match="Inconsistent model_http"):
+        compete(dev, cards, holdout_dataset=held, holdout_runs=runs, max_model_http_per_case=1)
+
+
+@pytest.mark.parametrize("value", ["-1", "0", "1.5"])
+def test_model_http_limit_requires_a_positive_integer(value, capsys):
+    with pytest.raises(SystemExit) as exc:
+        rsi.main(["compete", "--dataset", "d", "--runs", "a", "b", "--max-model-http-per-case", value])
+    assert exc.value.code == 2
+    assert "positive integer" in capsys.readouterr().err
+
+
+def test_model_http_limit_rejects_boolean_service_argument(tmp_path):
+    dev, cards = _runs(tmp_path)
+    with pytest.raises(RsiBadRequest, match="positive integer"):
+        compete(dev, cards, max_model_http_per_case=True)
+
+
+@pytest.mark.parametrize("group", ["baseline", "verified", "development", "holdout"])
+def test_repeated_run_flags_keep_early_rounds_in_order(compare_cli, tmp_path, capsys, group):
+    misses = ("s", "q", "r")
+    if group in {"baseline", "verified"}:
+        args = compare_cli(direct_misses=misses, wrong=misses)
+        flags = {"baseline": "--baseline-runs", "verified": "--verified-runs"}
+    else:
+        dev, cards = _runs(tmp_path, misses)
+        held, runs = _runs(tmp_path, misses, holdout=True)
+        args = ["compete", "--dataset", str(dev), "--runs", *map(str, cards)]
+        args.extend(["--holdout-dataset", str(held), "--holdout-runs", *map(str, runs)])
+        flags = {"development": "--runs", "holdout": "--holdout-runs"}
+
+    repeated = args.copy()
+    for name, flag in flags.items():
+        first = args.index(flag) + 1
+        for index, path in enumerate(args[first : first + 3]):
+            prepared = 3 if name == group and index == 0 else 1
+            _http_evidence(Path(path), ((prepared, 1),) * 4)
+        repeated.insert(repeated.index(flag) + 2, flag)
+
+    assert rsi.main([*args, "--json"]) == 0
+    original = json.loads(capsys.readouterr().out)
+    assert rsi.main([*repeated, "--max-model-http-per-case", "2", "--json"]) == 1
+    capture = capsys.readouterr()
+    assert not capture.out and f"{group} round 1" in capture.err
+    assert rsi.main([*repeated, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == original
+
+
+def test_repeated_run_flags_preserve_duplicate_run_checks(compare_cli, tmp_path, capsys):
+    dev, cards = _runs(tmp_path)
+    args = ["compete", "--dataset", str(dev), "--runs", str(cards[0]), "--runs", *map(str, cards)]
+    assert rsi.main([*args, "--json"]) == 1
+    assert not capsys.readouterr().out

@@ -57,6 +57,23 @@ def _extra_call_budget(value: str) -> int:
     return int(value)
 
 
+def _model_http_budget(value: str) -> int:
+    number = int(value) if value.isdecimal() else 0
+    if not number:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def _add_http_budget(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--max-model-http-per-case",
+        type=_model_http_budget,
+        metavar="N",
+        help="Reject the offline report if any case lacks model HTTP evidence or prepared more than N requests. "
+        "N must be positive. Live requests are unaffected.",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``chrys rsi`` parser."""
     parser = argparse.ArgumentParser(
@@ -218,19 +235,30 @@ def build_parser() -> argparse.ArgumentParser:
         "compare", help="Compare verified answers with independent direct runs and their own drafts", add_help=False
     )
     _add_help(compare)
+    _add_http_budget(compare)
     compare.add_argument("--dataset", required=True, type=Path)
     compare.add_argument(
-        "--baseline-runs", required=True, type=Path, nargs="+", help="Ordered direct reference scorecards"
+        "--baseline-runs",
+        required=True,
+        type=Path,
+        nargs="+",
+        action="extend",
+        help="Ordered direct reference scorecards",
     )
-    compare.add_argument("--verified-runs", required=True, type=Path, nargs="+", help="Ordered verified scorecards")
+    compare.add_argument(
+        "--verified-runs", required=True, type=Path, nargs="+", action="extend", help="Ordered verified scorecards"
+    )
     compare.add_argument("--json", action="store_true", help="Emit JSON")
 
     race = commands.add_parser(
         "compete", help="Rank verification policies on repeated verified evaluations", add_help=False
     )
     _add_help(race)
+    _add_http_budget(race)
     race.add_argument("--dataset", required=True, type=Path)
-    race.add_argument("--runs", required=True, type=Path, nargs="+", help="Full scorecards from verified evaluations")
+    race.add_argument(
+        "--runs", required=True, type=Path, nargs="+", action="extend", help="Full scorecards from verified evaluations"
+    )
     race.add_argument(
         "--verified",
         choices=("all", "operations"),
@@ -239,7 +267,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     race.add_argument("--holdout-dataset", type=Path, help="Independent dataset for confirming the selected policy")
     race.add_argument(
-        "--holdout-runs", type=Path, nargs="+", help="At least two complete holdout scorecards with the same policy"
+        "--holdout-runs",
+        type=Path,
+        nargs="+",
+        action="extend",
+        help="At least two complete holdout scorecards with the same policy",
     )
     race.add_argument(
         "--max-extra-calls-per-round",
@@ -331,13 +363,17 @@ def _omission_lines(name: str, stats: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _usage_lines(usage: dict[str, list[dict[str, int | None]]]) -> list[str]:
+def _usage_lines(name: str, usage: dict[str, list[dict[str, int | None]]]) -> list[str]:
     lines = []
     for group, rounds in usage.items():
         for key in rounds[0]:
             values = ("unknown" if item[key] is None else str(item[key]) for item in rounds)
-            lines.append(f"session_usage.{group}.{key}={','.join(values)}")
+            lines.append(f"{name}.{group}.{key}={','.join(values)}")
     return lines
+
+
+def _http_budget_lines(report: dict[str, Any]) -> list[str]:
+    return [f"{key}={report[key]}" for key in ("max_model_http_per_case", "peak_model_http_per_case") if key in report]
 
 
 def _get_detail_lines(detail: dict[str, object]) -> list[str]:
@@ -450,7 +486,9 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
     if args.command == "compare":
         from chrys.service.rsi.competition import compare_runs
 
-        report = compare_runs(args.dataset, args.baseline_runs, args.verified_runs)
+        report = compare_runs(
+            args.dataset, args.baseline_runs, args.verified_runs, max_model_http_per_case=args.max_model_http_per_case
+        )
         lines = [f"policy={report['policy']}", f"rounds={report['rounds']}"]
         lines.extend(
             f"{name}={report[name]['passed']}/{report[name]['total']}" for name in ("baseline", "draft", "verified")
@@ -474,7 +512,9 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
         for key, values in report["attribution"].items():
             lines.append(f"attribution.{key}={','.join(map(str, values)) or 'none'}")
         lines.append(f"extra_calls_per_round={','.join(map(str, report['extra_calls_per_round']))}")
-        lines.extend(_usage_lines(report.get("session_usage", {})))
+        lines.extend(_usage_lines("session_usage", report.get("session_usage", {})))
+        lines.extend(_usage_lines("model_http", report.get("model_http", {})))
+        lines.extend(_http_budget_lines(report))
         _emit(report, as_json=args.json, lines=lines)
         return 0
     if args.command == "compete":
@@ -489,6 +529,7 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
             holdout_dataset=args.holdout_dataset,
             holdout_runs=args.holdout_runs,
             max_extra_calls_per_round=args.max_extra_calls_per_round,
+            max_model_http_per_case=args.max_model_http_per_case,
             verified=args.verified,
         )
         lines = [f"winner={decision['winner']}"]
@@ -505,6 +546,7 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
                     lines.append(f"{group}.{name}.extra_calls_per_round={calls}")
                     if stats["blocked_by"]:
                         lines.append(f"{group}.{name}.blocked_by={','.join(stats['blocked_by'])}")
+        lines.extend(_http_budget_lines(decision))
         _emit(decision, as_json=args.json, lines=lines)
         return 0
     if args.command == "eval":

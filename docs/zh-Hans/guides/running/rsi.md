@@ -180,7 +180,17 @@ icode rsi compare --dataset ./dev.json --baseline-runs A1/scorecard.json A2/scor
 
 `session_usage.input_pairs_per_round` 按同轮同题号配对。`comparable` 统计两侧输入计数均为正数的题数，`different` 统计其中计数不同的题数，即使整轮总量相同也能看出差异。其余记入 `unknown`，包括输入为零但可能缺少分项的情况。仅凭计数无法判断模型收到的内容是否相同。
 
-`compare` 和 `compete` 会用已绑定摘要的单次作答记录核对用量，保留集也要核对。证据不一致时拒绝比较。用量不影响判分或排名。所有轮次均无用量时保留原报告格式。
+任一轮记录了模型 HTTP 活动时，`model_http.baseline` 和 `model_http.verified` 会逐轮列出观测次数 `observed_attempts` 和缺失次数 `missing_attempts`。小计包括客户端准备请求的次数 `prepared` 和收到响应头的次数 `headers_received`，后者包含 HTTP 错误响应。整轮没有观测时，两项均为 `null`（文本显示 `unknown`）。已观测到请求准备但未收到响应头时，后者为零。
+
+`model_http.pairs_per_round` 按同轮同题号配对。两侧都有观测的题数记入 `comparable`，其余记入 `unknown`。在可比题中，`different_prepared` 和 `different_headers_received` 分别统计两项计数不一致的题数，整轮合计相同也能看出差异。一次作答可能涉及多次模型调用、重定向或重试。无法据此判定重试次数、响应是否完整或实际费用。
+
+`compare` 和 `compete` 会用已绑定摘要的单次作答记录核对用量，保留集也要核对。证据不一致时拒绝比较。用量不影响判分或排名。默认情况下，所有轮次均无用量时保留原报告格式。
+
+`--baseline-runs`、`--verified-runs`、`--runs` 和 `--holdout-runs` 均可重复指定。每个参数按输入顺序合并其全部路径。例如，`--runs A --runs B C` 等同于 `--runs A B C`。所有轮次都参与核对，重复的运行记录会被拒绝。
+
+需要完整的 HTTP 记录时，可给 `compare` 或 `compete` 加上 `--max-model-http-per-case N`，其中 N 为正整数。例如，`--max-model-http-per-case 3` 要求每轮每题准备请求的次数最多为三次，未收到响应头的请求也计入。该检查覆盖 `compare` 的独立直答与核验记录，以及 `compete` 的开发集与所提供的保留集。任一题缺少观测或超限都会拒绝整份报告，不剔除题目，也不改选其他策略。
+
+通过检查后，报告会列出上限 `max_model_http_per_case` 与所有轮次中单题的最高观测值 `peak_model_http_per_case`。该检查仅复核已有记录，无法拦截实时请求或阻止扣费。
 
 `pairing_sensitivity` 检查独立轮次的配对顺序是否影响结论。每种一一配对方式都有一个最小轮次分差。`worst_gain_lower_bound` 和 `worst_gain_upper_bound` 分别表示这些分差的最小值和最大值。例如，A 两轮通过 2、3 题，B 两轮通过 3、4 题，原顺序下两轮均多通过 1 题。下界为 0，上界为 1，说明换个顺序可能有一轮打平。
 
