@@ -51,6 +51,7 @@ from chrys.app.tui.screens.sessions.presenter import (
     build_workflow_rows,
     column_by_key,
     directory_display,
+    fold_search_width,
     fork_anchors,
     format_tokens,
     last_interaction_display,
@@ -292,6 +293,13 @@ def _notify_deleted(notify: Callable[[], None], deletion: asyncio.Future[None]) 
     """Report a deletion that reached the store, whether or not F1 is still open."""
     if not deletion.cancelled() and deletion.exception() is None:
         notify()
+
+
+def _highlight_matches(value: Text, query: str, style: Style, *, start: int = 0) -> None:
+    """Mark literal matches on the original cell or the value portion of a tooltip."""
+    pattern = re.compile(re.escape(fold_search_width(query)), re.IGNORECASE)
+    for match in pattern.finditer(fold_search_width(value.plain), start):
+        value.stylize(style, match.start(), match.end())
 
 
 def _next_cursor_row_after_delete(deleted_row: int, remaining_count: int) -> int | None:
@@ -838,7 +846,7 @@ class SessionsScreen(BaseDialog[SessionPick | None]):
         value = Text(cell, justify="right" if column.numeric else "left")
         if highlight:
             if column.searched:
-                value.highlight_words([highlight], match_style, case_sensitive=False)
+                _highlight_matches(value, highlight, match_style)
             if not row.matched:
                 # Ancestor kept only to anchor a matching fork subtree.
                 value.stylize("dim")
@@ -909,11 +917,10 @@ class SessionsScreen(BaseDialog[SessionPick | None]):
             )
         lines = [Text(line) for line in parts]
         if row.matched and (query := self._shown_query.strip()):
-            pattern, style = re.compile(re.escape(query), re.IGNORECASE), self._match_style()
+            style = self._match_style()
             for line in lines:
                 if (start := value_starts.get(line.plain)) is not None:
-                    for match in pattern.finditer(line.plain, start):
-                        line.stylize(style, match.start(), match.end())
+                    _highlight_matches(line, query, style, start=start)
         return Text("\n").join(lines)
 
     def _restore_cursor(

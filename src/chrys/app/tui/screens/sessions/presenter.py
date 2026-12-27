@@ -290,6 +290,33 @@ def _complete_chat_cells(
     return cells
 
 
+# Only fullwidth ASCII and the ideographic space have a one-to-one mapping here.
+# Keep source offsets intact for snippet slicing and highlighting. These keys
+# are never used to resolve a path or identify a session.
+_SEARCH_WIDTHS = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)} | {0x3000: 0x20}
+_WIDE_FOR_ASCII = {chr(narrow): chr(wide) for wide, narrow in _SEARCH_WIDTHS.items()}
+
+
+def fold_search_width(text: str) -> str:
+    """Compare fullwidth keyboard input with ASCII without changing its length."""
+    return text if text.isascii() else text.translate(_SEARCH_WIDTHS)
+
+
+def _search_text(text: str, query_norm: str) -> str:
+    """Only fold characters that could occur in this match. Keep offsets intact."""
+    if text.isascii():
+        return text.lower()
+    # Avoid translating every character in long CJK histories for each keystroke.
+    # Bound the cost of processing pasted queries and preserve contextual casing.
+    if len(query_norm) > len(_SEARCH_WIDTHS) or "Σ" in text:
+        return fold_search_width(text).lower()
+    lowered = text.lower()
+    for char in set(query_norm):
+        if wide := _WIDE_FOR_ASCII.get(char):
+            lowered = lowered.replace(wide, char)
+    return lowered
+
+
 def _matches_cells(cells: dict[str, str], query_norm: str) -> bool:
     """Search the strings of the visible columns selected for matching.
 
@@ -309,7 +336,7 @@ def _matches_cells(cells: dict[str, str], query_norm: str) -> bool:
     other needs a folder walk per session, which a search across every
     session cannot afford.
     """
-    return not query_norm or query_norm in "\n".join(cells.values()).lower()
+    return not query_norm or query_norm in _search_text("\n".join(cells.values()), query_norm)
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,8 +354,8 @@ class SearchMatch:
 
 
 def normalize_query(query: str) -> str:
-    """The form every match compares: trimmed and lower-cased like the haystacks."""
-    return query.strip().lower()
+    """Trim the query and use the same comparison form as the searched text."""
+    return fold_search_width(query.strip()).lower()
 
 
 def chat_match(
@@ -343,7 +370,7 @@ def chat_match(
         return SearchMatch(cells=True, prompt=False)
     return SearchMatch(
         cells=_matches_cells(_chat_search_cells(meta, workspace_names, directory_cache=directory_cache), query_norm),
-        prompt=query_norm in _prompt_haystack(meta).lower(),
+        prompt=query_norm in _search_text(_prompt_haystack(meta), query_norm),
     )
 
 
@@ -364,7 +391,7 @@ def workflow_match(
         cells=_matches_cells(
             _workflow_search_cells(meta, run, status_labels, directory_cache=directory_cache), query_norm
         ),
-        prompt=query_norm in run.input_text.lower(),
+        prompt=query_norm in _search_text(run.input_text, query_norm),
     )
 
 
@@ -402,7 +429,7 @@ def rank_search_matches(
         # Ranking only needs the first hit. Leave the full prompt untouched for visible matches.
         if _matches_cells(cells, query_norm):
             visible.append(entry)
-        elif query_norm in prompt.lower():
+        elif query_norm in _search_text(prompt, query_norm):
             prompt_only.append(entry)
     return (*visible, *prompt_only)
 
@@ -461,7 +488,7 @@ _PROMPT_SNIPPET_CONTEXT = 24
 
 
 def _source_index(prompt: str, offset: int) -> int:
-    """Locate a character of prompt.lower() in the original prompt.
+    """Locate a character of the width-folded, lowercased text in the original prompt.
 
     Only İ expands under default lowercasing. Count it in the left half
     of each remaining range, so the total number of characters scanned
@@ -486,7 +513,7 @@ def _row_match(cells: dict[str, str], query_norm: str, prompt: str) -> tuple[boo
     row and locates its tooltip evidence.
 
     Lowercasing may change string length ("İ" lowers to "i" plus a
-    combining dot), so an index found in ``prompt.lower()`` cannot be
+    combining dot), so an index found in the comparison text cannot be
     applied to *prompt* itself — after any expanding character it drifts
     right of the real match and slices a wrong or even empty window.
     The match position is ALWAYS taken from the whole-string lowered
@@ -496,7 +523,7 @@ def _row_match(cells: dict[str, str], query_norm: str, prompt: str) -> tuple[boo
     """
     if _matches_cells(cells, query_norm):
         return True, ""
-    lowered = prompt.lower()
+    lowered = _search_text(prompt, query_norm)
     index = lowered.find(query_norm)
     if index < 0:
         return False, ""

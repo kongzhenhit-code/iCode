@@ -355,6 +355,21 @@ class TestFilter:
         sessions = [_meta("aaa", title="Fix The Bug")]
         assert _ids(build_session_rows(sessions, query="fix the")) == ["aaa"]
 
+    def test_fullwidth_search_handles_mixed_input_without_merging_workspaces_or_paths(self) -> None:
+        wide = "项目\uff21\uff0d\uff12"
+        chat = _meta("chat", title="摘要", cwd="/资料/" + wide)
+        other = _meta("other", title="摘要", cwd="/资料/项目A-2")
+        names = presenter.WorkspaceNames(by_session={"other": "团队\uff22\u3000\uff13"}, has_workspaces=True)
+        for query in ("项目a-2", wide):
+            rows = build_session_rows([chat, other], query=query, workspace_names=names)
+            assert {row.meta.session_id: row.cwd for row in rows} == {"chat": "/资料/" + wide, "other": "/资料/项目A-2"}
+        (row,) = build_session_rows([chat, other], query="团队b 3", workspace_names=names)
+        assert row.meta.session_id == "other"
+        assert row.cells["workspace"] == names.by_session["other"]
+        # Only the displayed folder name is searched, even with a fullwidth slash.
+        assert not build_session_rows([chat], query="资料\uff0f项目")
+        assert not build_session_rows([_meta("version", title="版本①")], query="版本1")
+
     def test_query_matches_only_visible_text(self) -> None:
         """Invisible text (UUID tail, full path) must NOT match — a row
         included without a visible highlight reads as a false positive."""
@@ -547,6 +562,31 @@ class TestRankSearchMatches:
         ]
         assert _ranked(sessions, "  KERNEL ") == ["c-newer", "c-oldest", "p-newest", "p-older"]
         assert _ranked(sessions, "nothing like it") == []
+
+    def test_search_width_handles_all_keyboard_pairs_and_long_pasted_queries(self) -> None:
+        narrow = "".join(chr(code) for code in range(33, 127))
+        wide = "".join(chr(code + 0xFEE0) for code in range(33, 127))
+        for source, query in ((narrow, wide), (wide, narrow)):
+            for a, b in zip(source, query, strict=True):
+                assert presenter.normalize_query(b) in presenter._search_text(a, presenter.normalize_query(b))
+            text = "İΣ" + source * 2
+            needle = presenter.normalize_query("İΣ" + query * 2)
+            assert presenter._search_text(text, needle) == needle
+            assert presenter._search_text(source * 2, needle) == narrow.lower() * 2
+
+    def test_fullwidth_search_agrees_across_ranking_rows_and_workflow_inputs(self) -> None:
+        wide = "季度\uff31\uff14"
+        chat = _meta("chat", prompts="İ" * 40 + wide)
+        flow = _workflow("flow", input_text="对比季度Q4")
+        sessions = [chat, flow, _meta("title", title="季度q4"), _workflow("run", title=wide)]
+        for query in (wide, "季度q4"):
+            assert _ranked(sessions, query) == ["title", "run", "chat", "flow"]
+            normalized = presenter.normalize_query(query)
+            assert isinstance(chat, ChatSessionMeta)
+            assert presenter.chat_match(chat, normalized) == presenter.SearchMatch(cells=False, prompt=True)
+            assert presenter.workflow_match(flow, normalized, workflow_status_labels()).prompt
+            assert build_session_rows(sessions, query=query)[1].prompt_snippet == "…" + "İ" * 24 + wide
+            assert build_workflow_rows(sessions, query=query)[1].prompt_snippet == "对比季度Q4"
 
     def test_ranking_and_rows_skip_prompt_search_after_a_visible_match(self) -> None:
         searched: list[str] = []
