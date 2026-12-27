@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 LEDGER_INSTRUCTION_VERSION = 2
 
@@ -138,7 +138,7 @@ def _group_template(text: str, k: int) -> tuple[str, str]:
     return "{group}" + left + "{winners}" + right + "{score}", ranks[1] if k > 1 else "+"
 
 
-def _chinese(prompt: str, *, legacy: bool, context: bool) -> dict[str, object]:
+def _ledger_sections(prompt: str) -> tuple[list[str], list[str]]:
     lines = [line.strip() for line in prompt.splitlines() if line.strip()]
     end = len(lines)
     while end and re.fullmatch(rf"{_NAME}(?:\s+{_NAME}){{6}}", lines[end - 1]):
@@ -148,85 +148,126 @@ def _chinese(prompt: str, *, legacy: bool, context: bool) -> dict[str, object]:
     header = "".join(lines[:end])
     if len(header) > 3072:
         raise ValueError("Instruction block too large")
-    parsed: dict[str, str] = {}
-    seen = []
-    columns = []
-    fields: list[str] = []
+    return re.split(r"[。,;\uff0c\uff1b]", header.rstrip("。;\uff1b")), lines[end:]
+
+
+def _literal_template(raw: str) -> str:
+    # Normalizing prose must not rewrite literal delimiters or remove spaces
+    # requested inside the quoted output.
+    literal = re.search(r'[“"]([^”"]+)[”"]\s*$', raw)
+    if not literal or any(c.isspace() for c in literal[1]):
+        raise ValueError("Unsupported literal template")
+    return literal[1]
+
+
+@dataclass(slots=True)
+class _Instructions:
+    """Accumulate clauses in order, retaining the distinction between no heading and an unlabelled heading."""
+
+    parsed: dict[str, str] = field(default_factory=dict)
+    seen: list[str] = field(default_factory=list)
+    fields: list[str] = field(default_factory=list)
     labels: set[str] | None = None
-    halfwidth = False
-    total_format = None
-    for index, raw in enumerate(re.split(r"[。,;\uff0c\uff1b]", header.rstrip("。;\uff1b"))):
+    halfwidth: bool = False
+    total_format: str | None = None
+
+    def read(self, raw: str, *, legacy: bool, allow_title: bool) -> None:
         part = unicodedata.normalize("NFKC", raw)
-        column_match = re.fullmatch(r'(?:每行字段为|每行是|列:|表头:)(?:“([^”]+)”|"([^"]+)"|(.+))', part.strip())
-        if column_match and not columns:
-            fields = next(s for s in column_match.groups() if s).split()
-            columns = [_ALIASES.get(c, "") for c in fields]
-            continue
+        columns = re.fullmatch(r'(?:每行字段为|每行是|列:|表头:)(?:“([^”]+)”|"([^"]+)"|(.+))', part.strip())
+        if columns and not self.fields:
+            self.fields = next(s for s in columns.groups() if s).split()
+            return
         clause = "".join(part.split())
-        if not legacy and clause in ("不回退到旧版", "不回退旧版本"):
-            continue
-        if not legacy and total_format is None:
-            if clause == "总净额只写数字":
-                total_format = "数值"
-                continue
-            if match := re.fullmatch(r'总净额(?:写成|格式为)(?:“([^”]+)”|"([^"]+)")', raw.strip()):
-                total_format = match[1] or match[2]
-                continue
+        if not legacy and self._extension(raw, clause):
+            return
+        if self._note_or_title(clause, allow_title=allow_title):
+            return
+        self._rule(raw, clause)
+
+    def _extension(self, raw: str, clause: str) -> bool:
+        if clause in ("不回退到旧版", "不回退旧版本"):
+            return True
+        if self.total_format is not None:
+            return False
+        if clause == "总净额只写数字":
+            self.total_format = "数值"
+            return True
+        if match := re.fullmatch(r'总净额(?:写成|格式为)(?:“([^”]+)”|"([^"]+)")', raw.strip()):
+            self.total_format = match[1] or match[2]
+            return True
+        return False
+
+    def _note_or_title(self, clause: str, *, allow_title: bool) -> bool:
+        # Short notes such as 核对台账 predate headings and keep their original interpretation.
         if re.fullmatch(_NOTES, clause):
-            if labels is not None:
+            if self.labels is not None:
                 if clause.startswith("核对"):
                     raise ValueError("Repeated ledger heading")
                 if clause.startswith("不跨"):
-                    labels.add(clause.removeprefix("不跨").removesuffix("冲抵"))
-            halfwidth |= clause in ("标点为半角", "标点均为半角")
-            continue
-        if index == 0 and context and not legacy and (heading := _TITLE.fullmatch(clause)):
-            labels = {label for label in heading.groups() if label}
-            continue
+                    self.labels.add(clause.removeprefix("不跨").removesuffix("冲抵"))
+            self.halfwidth |= clause in ("标点为半角", "标点均为半角")
+            return True
+        if allow_title and (heading := _TITLE.fullmatch(clause)):
+            self.labels = {label for label in heading.groups() if label}
+            return True
+        return False
+
+    def _rule(self, raw: str, clause: str) -> None:
         for key, rule in _RULES.items():
-            if key not in seen and (matched := re.fullmatch(rule, clause)):
-                parsed.update(matched.groupdict(default=""))
-                if labels is not None and key in ("net", "top", "score", "rank", "template", "suffix"):
-                    # Only inspect already validated field references, never
-                    # customer names or the free-form labels of signed actions.
-                    labels.update(re.findall(rf"{_GROUP}|{_PERSON}", clause.replace("的组合", "")))
-                if key == "template":
-                    # Normalizing prose must not rewrite literal delimiters
-                    # or remove spaces requested inside the quoted output.
-                    literal = re.search(r'[“"]([^”"]+)[”"]\s*$', raw)
-                    if not literal or any(c.isspace() for c in literal[1]):
-                        raise ValueError("Unsupported literal template")
-                    parsed["group_template"] = literal[1]
-                seen.append(key)
+            if key not in self.seen and (matched := re.fullmatch(rule, clause)):
+                self.parsed.update(matched.groupdict(default=""))
                 break
         else:
             raise ValueError("Unsupported instruction")
-    if labels is not None and not labels.issubset(fields):
-        raise ValueError("Heading or grouping rules do not match the ledger columns")
-    if len(seen) != len(_RULES) or seen.index("latest") > seen.index("filter"):
-        raise ValueError("Incomplete or conflicting ledger rules")
-    k = _count(parsed["k"])
-    if parsed["sum_k"] and _count(parsed["sum_k"]) != k:
-        raise ValueError("Top K differs from the score definition")
-    template = parsed["group_template"]
-    group, join = _group_template(unicodedata.normalize("NFKC", template) if halfwidth else template, k)
-    total = "{total}"
-    if total_format is not None:
-        literal = unicodedata.normalize("NFKC", total_format) if halfwidth else total_format
-        if not re.fullmatch(r"(?:(?:合计|总净额)[:=])?数值", literal):
-            raise ValueError("Unsupported total template")
-        total = literal.removesuffix("数值") + "{total}"
-    sep = {"竖线": "|", "分号": ";", "逗号": ","}.get(parsed["sep"], parsed["sep"])
+        if self.labels is not None and key in ("net", "top", "score", "rank", "template", "suffix"):
+            # Inspect only validated field references, never customer names or action labels.
+            self.labels.update(re.findall(rf"{_GROUP}|{_PERSON}", clause.replace("的组合", "")))
+        if key == "template":
+            self.parsed["group_template"] = _literal_template(raw)
+        self.seen.append(key)
+
+    def validate(self) -> int:
+        if self.labels is not None and not self.labels.issubset(self.fields):
+            raise ValueError("Heading or grouping rules do not match the ledger columns")
+        if len(self.seen) != len(_RULES) or self.seen.index("latest") > self.seen.index("filter"):
+            raise ValueError("Incomplete or conflicting ledger rules")
+        k = _count(self.parsed["k"])
+        if self.parsed["sum_k"] and _count(self.parsed["sum_k"]) != k:
+            raise ValueError("Top K differs from the score definition")
+        return k
+
+    def output(self, k: int) -> dict[str, str]:
+        template = self.parsed["group_template"]
+        group, join = _group_template(unicodedata.normalize("NFKC", template) if self.halfwidth else template, k)
+        total = "{total}"
+        if self.total_format is not None:
+            literal = unicodedata.normalize("NFKC", self.total_format) if self.halfwidth else self.total_format
+            if not re.fullmatch(r"(?:(?:合计|总净额)[:=])?数值", literal):
+                raise ValueError("Unsupported total template")
+            total = literal.removesuffix("数值") + "{total}"
+        separator = self.parsed["sep"]
+        sep = {"竖线": "|", "分号": ";", "逗号": ","}.get(separator, separator)
+        return {"group": group, "join": join, "sep": sep, "total": total}
+
+
+def _chinese(prompt: str, *, legacy: bool, context: bool) -> dict[str, object]:
+    clauses, rows = _ledger_sections(prompt)
+    instructions = _Instructions()
+    for index, raw in enumerate(clauses):
+        instructions.read(raw, legacy=legacy, allow_title=index == 0 and context and not legacy)
+    k = instructions.validate()
+    output = instructions.output(k)
+    parsed = instructions.parsed
     return {
         "schema": "ledger_v1",
-        "columns": columns,
-        "rows": lines[end:],
+        "columns": [_ALIASES.get(c, "") for c in instructions.fields],
+        "rows": rows,
         "actions": [parsed["credit"], parsed["debit"]],
         "statuses": [parsed["accept"], parsed["reject"]],
         "group_order": _order(parsed["groups"]),
         "customer_order": _order(parsed["customers"]),
         "top_k": k,
-        "output": {"group": group, "join": join, "sep": sep, "total": total},
+        "output": output,
         "group_count": _count(parsed["ng"]) if parsed["ng"] else None,
         "segments": _count(parsed["segments"]) if parsed["segments"] != "各" else None,
     }
