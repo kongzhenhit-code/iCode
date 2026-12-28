@@ -198,6 +198,8 @@ icode rsi compare --dataset ./dev.json --baseline-runs A1/scorecard.json A2/scor
 
 `leave_one_out` 每次从所有轮次中去掉同一题，保留原有配对顺序和完整报告的判定。题面文本完全相同的多个 ID 一起去掉。大小写和空白不同的题面分开统计。剩下的每个 ID 仍独立判定是否退步。对 `independent` 和 `paired` 分别统计去掉一题后仍满足条件的方案数。`all_rounds_positive_count` 表示每轮分差都为正的方案数，`no_regression_count` 表示剩余各题累计通过次数均未减少的方案数，`strict_gain_count` 表示同时满足两项的方案数。
 
+`leave_one_out.independent.strict_gain_for_all_pairings_count` 统计去掉一题后，在独立轮次的所有一一配对下都严格领先的方案数。每次删除后，核验端最低单轮通过数须高于直答端最高单轮通过数，且剩余各题均无累计退步。例如，删题后直答两轮通过 1、2 题，核验通过 2、3 题。原顺序下每轮都多通过一题，交换轮次会打平一次，因此这次删题不计入新指标。该诊断不改变原始判定。
+
 `strict_gain_for_all_omissions` 为真表示去掉任意一题仍严格领先。`strict_gain_lost` 为真表示原本严格领先，但去掉某题会使结论失效。例如，四题中有三种去除方案仍然通过，说明有一道题对这次胜出不可或缺，无论它被重复评测了多少轮。不同题面少于两个时，`omissions` 为 0，两组诊断均为 `null`。
 
 多个不同题面表示同一张通过校验的表格时，`protocol_leave_one_out` 会把同一表格的所有版本作为一组，一次去掉整组后复算。`exact_prompts` 是不同题面原文数，`groups` 是合并后的组数。例如，同一排班的两种行序加一道无关题，共三个题面、两个组。若仅排班题受益，单独去掉任一版本仍可能领先，同时去掉两个版本就会失去优势。

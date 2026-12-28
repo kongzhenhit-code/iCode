@@ -631,6 +631,26 @@ def _leave_one_out(
     }
 
 
+def _strict_pairing_omissions(
+    baseline: list[dict[str, bool]],
+    verified: list[dict[str, bool]],
+    groups: dict[str, list[str]],
+    regressed: set[str],
+) -> int:
+    """Count omissions where even the weakest verified round beats the strongest direct round."""
+
+    def remaining(rounds: list[tuple[dict[str, bool], int]], ids: list[str]) -> list[int]:
+        return [total - sum(row[key] for key in ids) for row, total in rounds]
+
+    direct = [(row, sum(row.values())) for row in baseline]
+    checked = [(row, sum(row.values())) for row in verified]
+    # A regression disappears only if its ID belongs to the omitted prompt.
+    return sum(
+        regressed.issubset(ids) and min(remaining(checked, ids)) > max(remaining(direct, ids))
+        for ids in groups.values()
+    )
+
+
 def _omission_reports(
     dataset: RsiDataset,
     baseline: list[dict[str, bool]],
@@ -648,6 +668,10 @@ def _omission_reports(
 
     exact = _omission_groups(dataset)
     reports = {"leave_one_out": evaluate(exact)}
+    if (summary := reports["leave_one_out"]["independent"]) is not None:
+        summary["strict_gain_for_all_pairings_count"] = _strict_pairing_omissions(
+            baseline, verified, exact, set(independent["regressed"])
+        )
     if merged := _protocol_groups(exact):
         reports["protocol_leave_one_out"] = {
             "exact_prompts": len(exact),

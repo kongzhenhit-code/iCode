@@ -252,6 +252,10 @@ def test_pairing_sensitivity_preserves_observed_order_and_same_drafts(compare_cl
         "strict_gain_for_all_pairings": False,
         "strict_gain_depends_on_order": True,
     }
+    # Dropping x leaves 1,2 direct versus 2,3 verified. A swap can tie, unlike dropping r.
+    omissions = first["leave_one_out"]["independent"]
+    assert omissions["strict_gain_count"] == 2
+    assert omissions["strict_gain_for_all_pairings_count"] == 1
     args[4], args[5] = args[5], args[4]
     assert rsi.main([*args, "--json"]) == 0
     second = json.loads(capsys.readouterr().out)
@@ -259,11 +263,15 @@ def test_pairing_sensitivity_preserves_observed_order_and_same_drafts(compare_cl
     assert second["independent"]["gain_per_round"] == [0, 2]
     assert not second["independent"]["strict_gain"]
     assert second["pairing_sensitivity"] == first["pairing_sensitivity"]
+    swapped = second["leave_one_out"]["independent"]
+    assert swapped["strict_gain_count"] == 1
+    assert swapped["strict_gain_for_all_pairings_count"] == 1
     assert second["paired"] == first["paired"]
     assert second["paired"]["gain_per_round"] == [1, 2]
     assert rsi.main(args) == 0
     lines = capsys.readouterr().out.splitlines()
     assert "independent.strict_gain=false" in lines
+    assert "leave_one_out.independent.strict_gain_for_all_pairings_count=1" in lines
     for key, value in second["pairing_sensitivity"].items():
         assert f"pairing_sensitivity.{key}={str(value).lower()}" in lines
     assert original == {path: path.read_bytes() for path in files}
@@ -306,6 +314,7 @@ def test_omit_a_whole_case_across_repeated_rounds(compare_cli, capsys):
             "all_rounds_positive_count": 3,
             "no_regression_count": 4,
             "strict_gain_count": 3,
+            "strict_gain_for_all_pairings_count": 3,
             "strict_gain_for_all_omissions": False,
             "strict_gain_lost": True,
         },
@@ -344,6 +353,28 @@ def test_omission_counts_check_each_round_and_remaining_net_regressions(
     assert result["strict_gain_lost"] is report[mode]["strict_gain"]
 
 
+def test_robust_pairings_and_robust_omissions_need_not_jointly_hold(compare_cli, capsys):
+    args = compare_cli(direct_misses=("srq", "sq"), wrong=("sr", "sq"))
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["pairing_sensitivity"]["strict_gain_for_all_pairings"]
+    omissions = report["leave_one_out"]["independent"]
+    assert omissions["strict_gain_for_all_omissions"]
+    # Omitting either s or q leaves 1,2 direct versus 2,3 verified, allowing a tie.
+    assert omissions["strict_gain_for_all_pairings_count"] == 2
+
+
+def test_all_pairings_still_require_no_remaining_regressions(compare_cli, capsys):
+    # Verified wins 3 to 1 in both rounds, but only dropping r removes the regression.
+    args = compare_cli(direct_misses=("sqx",) * 2, wrong=("r",) * 2)
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["independent"]["regressed"] == ["r"]
+    omissions = report["leave_one_out"]["independent"]
+    assert omissions["all_rounds_positive_count"] == 4
+    assert omissions["strict_gain_for_all_pairings_count"] == 1
+
+
 def test_single_case_has_no_omission_verdict(compare_cli, capsys, monkeypatch):
     monkeypatch.setattr(test_competition, "_PROMPTS", {"s": test_competition._PROMPTS["s"]})
     args = compare_cli(direct_misses=("s", "s"), wrong=("s", "s"))
@@ -373,6 +404,7 @@ def test_identical_prompt_under_several_ids_is_omitted_together(compare_cli, cap
         result = report["leave_one_out"]
         if include_control:
             assert result["omissions"] == 2
+            assert result["independent"]["strict_gain_for_all_pairings_count"] == 1
             assert result[name]["strict_gain_count"] == 1
             assert result[name]["strict_gain_lost"]
         else:
