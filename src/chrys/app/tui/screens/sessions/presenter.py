@@ -302,16 +302,24 @@ def fold_search_width(text: str) -> str:
     return text if text.isascii() else text.translate(_SEARCH_WIDTHS)
 
 
-def _search_text(text: str, query_norm: str) -> str:
+def _search_symbols(query_norm: str) -> set[str] | None:
+    """Bound the search plan for large pastes. None selects full width folding."""
+    return set(query_norm) if len(query_norm) <= len(_SEARCH_WIDTHS) else None
+
+
+def _search_text(text: str, query_norm: str, symbols: set[str] | None = None) -> str:
     """Only fold characters that could occur in this match. Keep offsets intact."""
     if text.isascii():
         return text.lower()
     # Avoid translating every character in long CJK histories for each keystroke.
-    # Bound the cost of processing pasted queries and preserve contextual casing.
-    if len(query_norm) > len(_SEARCH_WIDTHS) or "Σ" in text:
+    if symbols is None:
+        symbols = _search_symbols(query_norm)
+    # Many distinct symbols on short fields favor a single translation pass.
+    # Repeated symbols need only one replacement. Preserve contextual sigma.
+    if symbols is None or 4 * len(symbols) > len(text) or "Σ" in text:
         return fold_search_width(text).lower()
     lowered = text.lower()
-    for char in set(query_norm):
+    for char in symbols:
         if wide := _WIDE_FOR_ASCII.get(char):
             lowered = lowered.replace(wide, char)
     return lowered
@@ -337,7 +345,7 @@ def search_spans(text: str, query: str) -> Iterator[tuple[int, int]]:
             yield offsets[index], offsets[start - 1] + 1
 
 
-def _matches_cells(cells: dict[str, str], query_norm: str) -> bool:
+def _matches_cells(cells: dict[str, str], query_norm: str, symbols: set[str] | None = None) -> bool:
     """Search the strings of the visible columns selected for matching.
 
     These are the cells before the table fits them to the window: the full
@@ -356,7 +364,7 @@ def _matches_cells(cells: dict[str, str], query_norm: str) -> bool:
     other needs a folder walk per session, which a search across every
     session cannot afford.
     """
-    return not query_norm or query_norm in _search_text("\n".join(cells.values()), query_norm)
+    return not query_norm or query_norm in _search_text("\n".join(cells.values()), query_norm, symbols)
 
 
 @dataclass(frozen=True, slots=True)
@@ -433,6 +441,8 @@ def rank_search_matches(
     query_norm = normalize_query(query)
     if not query_norm:
         return tuple(entry for entry in entries if entry.meta.kind == "chat" or entry.meta.latest_run is not None)
+    # Keep the bounded comparison set local to this listing, never across searches.
+    symbols = _search_symbols(query_norm)
     visible: list[SessionListingEntry] = []
     prompt_only: list[SessionListingEntry] = []
     directory_cache: dict[str, str] = {}
@@ -447,9 +457,9 @@ def rank_search_matches(
         else:
             continue
         # Ranking only needs the first hit. Leave the full prompt untouched for visible matches.
-        if _matches_cells(cells, query_norm):
+        if _matches_cells(cells, query_norm, symbols):
             visible.append(entry)
-        elif query_norm in _search_text(prompt, query_norm):
+        elif query_norm in _search_text(prompt, query_norm, symbols):
             prompt_only.append(entry)
     return (*visible, *prompt_only)
 

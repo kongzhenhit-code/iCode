@@ -580,6 +580,42 @@ class TestRankSearchMatches:
             assert presenter._search_text(text, needle) == needle
             assert presenter._search_text(source * 2, needle) == narrow.lower() * 2
 
+    def test_pasted_filename_folds_short_prompts_once_but_keeps_long_histories_selective(self, monkeypatch) -> None:
+        query = "i\u0307-report-2026.12.28.csv"
+        filename = "İ-report-\uff12\uff10\uff12\uff16.12.28.CSV"
+        short = "导出 " + filename
+        long = "归档 " * 100 + filename
+        folded: list[str] = []
+        fold = presenter.fold_search_width
+
+        def counting(text: str) -> str:
+            folded.append(text)
+            return fold(text)
+
+        monkeypatch.setattr(presenter, "fold_search_width", counting)
+        sessions = [_meta("chat", prompts=short), _workflow("flow", input_text=long), _meta("miss", prompts=short[:-1])]
+        assert _ranked(sessions, query) == ["chat", "flow"]
+        assert folded.count(short) == 1
+        assert long not in folded
+        assert list(presenter.search_spans(short, query)) == [(3, len(short))]
+
+    def test_repeated_symbols_share_one_query_set_across_chat_and_workflow(self, monkeypatch) -> None:
+        query = "a" * 25
+        prompt = "日志" + "\uff21" * 25
+        sessions = [_meta("chat", prompts=prompt), _workflow("flow", input_text=prompt)]
+        calls: list[str] = []
+        symbols = presenter._search_symbols
+
+        def counted(text: str) -> set[str] | None:
+            calls.append(text)
+            return symbols(text)
+
+        monkeypatch.setattr(presenter, "_search_symbols", counted)
+        assert _ranked(sessions, query) == ["chat", "flow"]
+        assert calls == [query]
+        assert symbols(query) == {"a"}
+        assert symbols("a" * 100_000) is None
+
     def test_fullwidth_search_agrees_across_ranking_rows_and_workflow_inputs(self) -> None:
         wide = "季度\uff31\uff14"
         chat = _meta("chat", prompts="İ" * 40 + wide)
