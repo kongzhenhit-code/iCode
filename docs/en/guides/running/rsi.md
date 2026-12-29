@@ -126,6 +126,8 @@ icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.j
 
 Use one verifier revision across every verified round, including the holdout. If present, `verifier_revision` must agree on the scorecards and every case, even if no answer was changed. Historical runs with no revision may be replayed together unless the observed solver dispatch or grammar markers conflict. These checks cannot prove the identity of an unversioned verifier. Independent direct answers carry no verifier revision.
 
+If a round fails verification, use the group and 1-based round number in the error to locate its scorecard in argument order. For example, `holdout round 2` means the second holdout scorecard. For a newer revision or different solver dispatch, use the original verifier build with unmodified evidence. Unversioned records cannot identify their exact build.
+
 Both `compete` and `compare` reject tasks with `workdir` seeds. A dataset digest covers the declared path, not the contents that the agent actually saw. Ordinary evaluation still supports these tasks.
 
 By default, `compete` needs at least two complete `--verified all` runs. Keep each scorecard beside its original `cases.jsonl`, which contains prompts, model drafts, solver decisions and possibly route inputs. Keep private records local. Only declarative text checks are supported. Scripts, file checks, repeated sessions and retries are rejected.

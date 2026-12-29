@@ -964,3 +964,37 @@ def test_repeated_run_flags_preserve_duplicate_run_checks(compare_cli, tmp_path,
     args = ["compete", "--dataset", str(dev), "--runs", str(cards[0]), "--runs", *map(str, cards)]
     assert rsi.main([*args, "--json"]) == 1
     assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("kind", "group"), [("revision", "verified"), ("solver", "verified"), ("score", "baseline")])
+def test_replay_error_locates_round_without_echoing_evidence(kind, group, compare_cli, capsys):
+    args = compare_cli()
+    path = Path(args[-1] if group == "verified" else args[5])
+    card = json.loads(path.read_bytes())
+    rows = [json.loads(line) for line in path.with_name("cases.jsonl").read_bytes().splitlines()]
+    if kind == "revision":
+        card["verifier_revision"] = 999
+    elif kind == "solver":
+        rows[0]["verification"]["solver"] = _PRIVATE
+    else:
+        card["score"] = -1
+    _write(path, card, rows)
+    assert rsi.main([*args, "--json"]) == 1
+    captured = capsys.readouterr()
+    assert not captured.out and _PRIVATE not in captured.err and str(path) not in captured.err
+    assert f"{group} round 2" in captured.err
+    if kind == "revision":
+        assert "999" in captured.err and "supports up to" in captured.err
+    elif kind == "solver":
+        assert "solver" in captured.err and "original verifier" in captured.err
+
+
+def test_holdout_error_uses_its_own_round_numbers(tmp_path):
+    dev, cards = _runs(tmp_path)
+    held, held_cards = _runs(tmp_path, holdout=True)
+    card = json.loads(held_cards[0].read_bytes())
+    card["verifier_revision"] = True
+    held_cards[0].write_text(json.dumps(card), encoding="utf-8")
+    with pytest.raises(RsiBadRequest, match=r"holdout round 1.*verifier_revision") as exc:
+        compete(dev, cards, holdout_dataset=held, holdout_runs=held_cards)
+    assert "supports up to" not in str(exc.value)

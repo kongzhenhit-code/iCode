@@ -9,6 +9,7 @@ import json
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -81,7 +82,13 @@ def _revision(record: dict[str, Any]) -> int | None:
     # Earlier runners did not publish their revision. They predate the
     # parallel scheduler and cannot replay a later solver generation.
     latest = getattr(case_runner, "VERIFIER_REVISION", 1)
-    _require(type(value) is int and 1 <= value <= latest, "Unsupported verifier_revision")
+    _require(type(value) is int and value >= 1, "Unsupported verifier_revision")
+    if value > latest:
+        revision = str(value) if value <= 999_999 else "out of range"
+        raise RsiBadRequest(
+            f"Unsupported verifier_revision ({revision}). This build supports up to {latest}. "
+            "Replay the unmodified evidence with the original verifier build."
+        )
     return value
 
 
@@ -153,6 +160,11 @@ def _match(data: dict[str, Any], **fields: Any) -> None:
     for key, value in fields.items():
         actual = data[key]
         typed = type(actual) in (float, int) if isinstance(value, float) else type(actual) is type(value)
+        if key == "solver" and not (typed and actual == value):
+            raise RsiBadRequest(
+                "Incorrect or inconsistent solver in competition input. "
+                "Check the original verifier build and the recorded dispatch."
+            )
         _require(typed and actual == value, f"Incorrect or inconsistent {key} in competition input")
 
 
@@ -397,6 +409,17 @@ def _dataset_digest(dataset: RsiDataset) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _read_rounds[T](group: str, paths: list[Path], read: Callable[[Path], T]) -> list[T]:
+    """Locate a rejected round in CLI order without printing file names or case contents."""
+    results = []
+    for position, path in enumerate(paths, start=1):
+        try:
+            results.append(read(path))
+        except RsiBadRequest as exc:
+            raise RsiBadRequest(f"{group} round {position}: {exc.message}") from None
+    return results
+
+
 def _load(
     dataset_path: Path,
     scorecards: list[Path],
@@ -416,7 +439,8 @@ def _load(
             allowed = not case.script and case.raw["evaluation"]["expect"].keys() <= _TEXT_CHECKS
             _require(allowed, "Competition supports only declarative response checks")
         digest = _dataset_digest(dataset)
-        evidence = [_round(dataset, digest, path, batch) for path in scorecards]
+        group = "verified" if development is None else "holdout"
+        evidence = _read_rounds(group, scorecards, lambda path: _round(dataset, digest, path, batch))
     except OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, RsiDatasetInvalid, re.error:
         raise RsiBadRequest("Invalid competition dataset, scorecard or case record") from None
 
@@ -762,7 +786,7 @@ def compare_runs(
         dataset, runs, bound = _load(dataset_path, verified_runs, batch, require_bound=False)
         _require(bound and batch.execution is not None, "Comparison requires execution-bound verified runs")
         digest = _dataset_digest(dataset)
-        baseline = [_baseline(dataset, digest, path, batch) for path in baseline_runs]
+        baseline = _read_rounds("baseline", baseline_runs, lambda path: _baseline(dataset, digest, path, batch))
     except OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, re.error:
         raise RsiBadRequest("Invalid comparison dataset, scorecard or case record") from None
 
