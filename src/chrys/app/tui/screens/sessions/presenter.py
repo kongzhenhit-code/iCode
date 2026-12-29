@@ -10,6 +10,7 @@ running app.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -294,17 +295,26 @@ def _complete_chat_cells(
 # Keep source offsets intact for snippet slicing and highlighting. These keys
 # are never used to resolve a path or identify a session.
 _SEARCH_WIDTHS = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)} | {0x3000: 0x20}
+_WIDE_KEYBOARD_CHAR = re.compile(r"[\u3000\uff01-\uff5e]")
 _WIDE_FOR_ASCII = {chr(narrow): chr(wide) for wide, narrow in _SEARCH_WIDTHS.items()}
 
 
 def fold_search_width(text: str) -> str:
     """Compare fullwidth keyboard input with ASCII without changing its length."""
-    return text if text.isascii() else text.translate(_SEARCH_WIDTHS)
+    if text.isascii() or not _WIDE_KEYBOARD_CHAR.search(text):
+        return text
+    return text.translate(_SEARCH_WIDTHS)
 
 
 def _search_symbols(query_norm: str) -> set[str] | None:
     """Bound the search plan for large pastes. None selects full width folding."""
-    return set(query_norm) if len(query_norm) <= len(_SEARCH_WIDTHS) else None
+    if len(query_norm) <= len(_SEARCH_WIDTHS):
+        return set(query_norm)
+    # Cover a full indexed prompt (about 8k characters) without building a
+    # set of every distinct pasted character. Only ASCII has wide partners.
+    if len(query_norm) > 8192:
+        return None
+    return {char for char in _WIDE_FOR_ASCII if char in query_norm}
 
 
 def _search_text(text: str, query_norm: str, symbols: set[str] | None = None) -> str:
@@ -323,6 +333,13 @@ def _search_text(text: str, query_norm: str, symbols: set[str] | None = None) ->
         if wide := _WIDE_FOR_ASCII.get(char):
             lowered = lowered.replace(wide, char)
     return lowered
+
+
+def _contains_query(text: str, query_norm: str, symbols: set[str] | None = None) -> bool:
+    """Skip shorter fields unless lowercasing can expand a dotted I (see _source_index)."""
+    if len(query_norm) > len(text) and "İ" not in text:
+        return False
+    return query_norm in _search_text(text, query_norm, symbols)
 
 
 def search_spans(text: str, query: str) -> Iterator[tuple[int, int]]:
@@ -364,7 +381,7 @@ def _matches_cells(cells: dict[str, str], query_norm: str, symbols: set[str] | N
     other needs a folder walk per session, which a search across every
     session cannot afford.
     """
-    return not query_norm or query_norm in _search_text("\n".join(cells.values()), query_norm, symbols)
+    return not query_norm or _contains_query("\n".join(cells.values()), query_norm, symbols)
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,7 +415,7 @@ def chat_match(
         return SearchMatch(cells=True, prompt=False)
     return SearchMatch(
         cells=_matches_cells(_chat_search_cells(meta, workspace_names, directory_cache=directory_cache), query_norm),
-        prompt=query_norm in _search_text(_prompt_haystack(meta), query_norm),
+        prompt=_contains_query(_prompt_haystack(meta), query_norm),
     )
 
 
@@ -419,7 +436,7 @@ def workflow_match(
         cells=_matches_cells(
             _workflow_search_cells(meta, run, status_labels, directory_cache=directory_cache), query_norm
         ),
-        prompt=query_norm in _search_text(run.input_text, query_norm),
+        prompt=_contains_query(run.input_text, query_norm),
     )
 
 
@@ -459,7 +476,7 @@ def rank_search_matches(
         # Ranking only needs the first hit. Leave the full prompt untouched for visible matches.
         if _matches_cells(cells, query_norm, symbols):
             visible.append(entry)
-        elif query_norm in _search_text(prompt, query_norm, symbols):
+        elif _contains_query(prompt, query_norm, symbols):
             prompt_only.append(entry)
     return (*visible, *prompt_only)
 

@@ -616,6 +616,38 @@ class TestRankSearchMatches:
         assert symbols(query) == {"a"}
         assert symbols("a" * 100_000) is None
 
+    def test_pasted_paragraph_folds_only_the_symbols_that_can_match(self, monkeypatch) -> None:
+        query = "核对清单" * 30 + "Q4"
+        prompt = "归档 " + "核对清单" * 30 + "\uff31\uff14"
+        folded: list[str] = []
+        fold = presenter.fold_search_width
+
+        def counting(text: str) -> str:
+            folded.append(text)
+            return fold(text)
+
+        monkeypatch.setattr(presenter, "fold_search_width", counting)
+        rows = [_meta("chat", prompts=prompt), _workflow("flow", input_text=prompt)]
+        assert _ranked(rows, query) == ["chat", "flow"]
+        assert prompt not in folded
+        assert list(presenter.search_spans(prompt, query)) == [(3, len(prompt))]
+
+    def test_oversized_paste_skips_short_fields_but_allows_lowercase_expansion(self, monkeypatch) -> None:
+        query = "i\u0307" * 5000
+        short = "历史" * 59
+        expanded = "İ" * 5000
+        folded: list[str] = []
+        fold = presenter.fold_search_width
+
+        def counting(text: str) -> str:
+            folded.append(text)
+            return fold(text)
+
+        monkeypatch.setattr(presenter, "fold_search_width", counting)
+        assert _ranked([_meta("miss", prompts=short), _workflow("hit", input_text=expanded)], query) == ["hit"]
+        assert short not in folded
+        assert list(presenter.search_spans(expanded, query)) == [(0, len(expanded))]
+
     def test_fullwidth_search_agrees_across_ranking_rows_and_workflow_inputs(self) -> None:
         wide = "季度\uff31\uff14"
         chat = _meta("chat", prompts="İ" * 40 + wide)
