@@ -176,6 +176,30 @@ def _stock_rows(rows: list[str], days: int) -> dict[int, tuple[list[str], int, i
     return result
 
 
+STOCK_REASON_VERSION = 2
+
+
+def _stock_mismatch(draft: str, answer: str) -> str:
+    """Compare observable totals and closing batches after validating the output grammar."""
+    *flows, listing = draft.split("|")
+    *expected_flows, expected_listing = answer.split("|")
+    entries = [entry.split(":") for entry in listing.split(",")]
+    batches = dict(entries)
+    if len(batches) != len(entries):
+        return "stock_duplicate_batch"
+
+    # At most 512 receipts of 9 digits each. Reject impossible totals before
+    # converting a draft number that exceeds Python's integer string limit.
+    amounts = [*flows, *batches.values()]
+    expected = dict(entry.split(":") for entry in expected_listing.split(","))
+    received = sum(map(int, expected_flows)) + sum(map(int, expected.values()))
+    if any(len(n) > 12 for n in amounts) or sum(map(int, amounts)) != received:
+        return "stock_conservation"
+    if flows != expected_flows:
+        return "stock_allocation"
+    return "stock_batch_order" if batches == expected else "stock_batches"
+
+
 def solve_stock(prompt: str, draft: str) -> tuple[str, str]:
     """Replay daily receipts, expiration and ordered, all-or-nothing shipments."""
     spec, rows = _table(prompt, draft, "stock_v1", r"[0-9]+\s", _STOCK)
@@ -227,7 +251,7 @@ def solve_stock(prompt: str, draft: str) -> tuple[str, str]:
         return answer, "verified"
     if not re.fullmatch(r"(?:(?:0|[1-9][0-9]*)\|){3}[A-Z]+:[1-9][0-9]*(?:,[A-Z]+:[1-9][0-9]*)*", text):
         return answer, "format"
-    return answer, "stock_conservation"
+    return answer, _stock_mismatch(text, answer)
 
 
 _QUEUE = (

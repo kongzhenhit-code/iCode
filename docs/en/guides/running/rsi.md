@@ -112,6 +112,12 @@ Local solvers also accept structured JSON. This example receives ten units and s
 
 Each policy has its own best-candidate pointer. Use the same `--verified` option on `install` to export that profile. YAML contains only the profile. Continue to enable checks explicitly in RSI commands. Normal chat is unchanged.
 
+#### Inventory diagnostics
+
+Inventory checks report the first observable mismatch in `verification.reason`. A duplicate batch (`stock_duplicate_batch`) takes priority. For distinct batches, `stock_conservation` means the quantities do not add up to receipts. If they balance, check the reported waste and shipment totals (`stock_allocation`), then closing batch contents (`stock_batches`) or just their order (`stock_batch_order`). In the example above, `0|2|5|K:3` balances but swaps the two customers' shipments.
+
+New inventory records use `stock_reason_version: 2`. Replay validates the recorded version. Older records keep their original broader `stock_conservation` label. The correction and scoring rules are unchanged.
+
 #### Compare policies on the same drafts
 
 Use a trusted text-only development dataset and a different directory outside the repository for each run. The Bash example retains every round. A run with incorrect answers can exit 1 and still produce a complete scorecard.
