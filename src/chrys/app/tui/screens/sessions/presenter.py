@@ -246,10 +246,9 @@ def _chat_search_cells(
     The Workspace cell holds the whole name, like Title: the column shows at
     most 16 cells of it, so the search must not depend on what it shows.
     """
-    cells = _identity_cells(meta, listed_cwd(meta, workspace_names), directory_cache=directory_cache) | {
-        "title": title_display(meta),
-        "turns": str(meta.turn_count),
-    }
+    cells = _identity_cells(meta, listed_cwd(meta, workspace_names), directory_cache=directory_cache)
+    cells["title"] = title_display(meta)
+    cells["turns"] = str(meta.turn_count)
     if workspace_names.has_workspaces:
         cells["workspace"] = workspace_display(meta, workspace_names)
     return cells
@@ -263,11 +262,11 @@ def _workflow_search_cells(
     directory_cache: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """The searched cells of a Workflow row: every column but Last Active and Size."""
-    return _identity_cells(meta, meta.primary_cwd, directory_cache=directory_cache) | {
-        "workflow": run.title,
-        "runs": str(meta.run_count),
-        "status": status_labels[run.status],
-    }
+    cells = _identity_cells(meta, meta.primary_cwd, directory_cache=directory_cache)
+    cells["workflow"] = run.title
+    cells["runs"] = str(meta.run_count)
+    cells["status"] = status_labels[run.status]
+    return cells
 
 
 def row_cells(
@@ -295,6 +294,7 @@ def _complete_chat_cells(
 # Keep source offsets intact for snippet slicing and highlighting. These keys
 # are never used to resolve a path or identify a session.
 _SEARCH_WIDTHS = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)} | {0x3000: 0x20}
+_HAN_QUERY = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
 _WIDE_KEYBOARD_CHAR = re.compile(r"[\u3000\uff01-\uff5e]")
 _WIDE_FOR_ASCII = {chr(narrow): chr(wide) for wide, narrow in _SEARCH_WIDTHS.items()}
 
@@ -342,6 +342,38 @@ def _contains_query(text: str, query_norm: str, symbols: set[str] | None = None)
     return query_norm in _search_text(text, query_norm, symbols)
 
 
+def _query_matcher(query_norm: str) -> Callable[[str], bool]:
+    """Choose the comparison once per listing, across both rows and prompt excerpts."""
+    symbols = _search_symbols(query_norm)
+    initial = query_norm[0]
+    # Neither width folding nor lowercasing changes or produces a Han character.
+    if symbols is not None and _HAN_QUERY.match(initial):
+        if _HAN_QUERY.fullmatch(query_norm):
+            return lambda text: query_norm in text
+        return lambda text: query_norm in text or (initial in text and _contains_query(text, query_norm, symbols))
+
+    # For short keyboard queries, a missing initial can rule out an entire
+    # history. Keep the general comparison for i and k: dotted I and the
+    # Kelvin sign also lower to these initials.
+    wide = _WIDE_FOR_ASCII.get(initial)
+    if wide is None or initial in "ik" or len(query_norm) > len(_SEARCH_WIDTHS):
+        return lambda text: _contains_query(text, query_norm, symbols)
+
+    upper = initial.upper()
+    wide_upper = wide.upper()
+
+    def contains(text: str) -> bool:
+        # A literal hit is already normalized. For other possible matches,
+        # preserve whole-string casing, including contextual Greek sigma.
+        if query_norm in text:
+            return True
+        if initial not in text and upper not in text and wide not in text and wide_upper not in text:
+            return False
+        return _contains_query(text, query_norm, symbols)
+
+    return contains
+
+
 def search_spans(text: str, query: str) -> Iterator[tuple[int, int]]:
     """Find non-overlapping highlights using the exact search comparison."""
     needle = normalize_query(query)
@@ -362,8 +394,8 @@ def search_spans(text: str, query: str) -> Iterator[tuple[int, int]]:
             yield offsets[index], offsets[start - 1] + 1
 
 
-def _matches_cells(cells: dict[str, str], query_norm: str, symbols: set[str] | None = None) -> bool:
-    """Search the strings of the visible columns selected for matching.
+def _cell_text(cells: dict[str, str]) -> str:
+    """Join the strings of the visible columns selected for matching.
 
     These are the cells before the table fits them to the window: the full
     title and workspace name, and the directory name already capped at
@@ -381,7 +413,11 @@ def _matches_cells(cells: dict[str, str], query_norm: str, symbols: set[str] | N
     other needs a folder walk per session, which a search across every
     session cannot afford.
     """
-    return not query_norm or _contains_query("\n".join(cells.values()), query_norm, symbols)
+    return "\n".join(cells.values())
+
+
+def _matches_cells(cells: dict[str, str], query_norm: str) -> bool:
+    return not query_norm or _contains_query(_cell_text(cells), query_norm)
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,7 +495,7 @@ def rank_search_matches(
     if not query_norm:
         return tuple(entry for entry in entries if entry.meta.kind == "chat" or entry.meta.latest_run is not None)
     # Keep the bounded comparison set local to this listing, never across searches.
-    symbols = _search_symbols(query_norm)
+    matches = _query_matcher(query_norm)
     visible: list[SessionListingEntry] = []
     prompt_only: list[SessionListingEntry] = []
     directory_cache: dict[str, str] = {}
@@ -474,9 +510,9 @@ def rank_search_matches(
         else:
             continue
         # Ranking only needs the first hit. Leave the full prompt untouched for visible matches.
-        if _matches_cells(cells, query_norm, symbols):
+        if matches(_cell_text(cells)):
             visible.append(entry)
-        elif _contains_query(prompt, query_norm, symbols):
+        elif matches(prompt):
             prompt_only.append(entry)
     return (*visible, *prompt_only)
 
