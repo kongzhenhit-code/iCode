@@ -198,6 +198,8 @@ icode rsi compare --dataset ./dev.json --baseline-runs A1/scorecard.json A2/scor
 
 仅部分配对能让每轮分差都为正时，`round_gain_depends_on_order` 为真。若任一题的累计通过次数减少，所有配对都无法满足严格提升条件。`strict_gain_for_all_pairings` 和 `strict_gain_depends_on_order` 分别表示全部配对或仅部分配对满足完整判据。报告保留输入顺序和原始 `independent.strict_gain`，每份草稿始终与自身的核验结果配对。
 
+用 `independent.reliability` 检查分数提高后哪些题能稳定答对。每道题只归入一组。`always`、`sometimes` 和 `never` 分别表示在本次提供的轮次中全部通过、部分通过和从未通过。例如，`always_to_never` 列出独立基线每轮通过、验证后每轮都失败的题。若要对照同一份草稿和它的验证结果，查看 `paired.reliability`。普通输出显示出现过的各组题数，加 `--json` 可查看排好序的题目 ID。这些分组仅供复查，原有增益判定和选择规则保持不变。
+
 `leave_one_out` 每次从所有轮次中去掉同一题，保留原有配对顺序和完整报告的判定。题面文本完全相同的多个 ID 一起去掉。大小写和空白不同的题面分开统计。剩下的每个 ID 仍独立判定是否退步。对 `independent` 和 `paired` 分别统计去掉一题后仍满足条件的方案数。`all_rounds_positive_count` 表示每轮分差都为正的方案数，`no_regression_count` 表示剩余各题累计通过次数均未减少的方案数，`strict_gain_count` 表示同时满足两项的方案数。
 
 `leave_one_out.independent.strict_gain_for_all_pairings_count` 统计去掉一题后，在独立轮次的所有一一配对下都严格领先的方案数。每次删除后，核验端最低单轮通过数须高于直答端最高单轮通过数，且剩余各题均无累计退步。例如，删题后直答两轮通过 1、2 题，核验通过 2、3 题。原顺序下每轮都多通过一题，交换轮次会打平一次，因此这次删题不计入新指标。该诊断不改变原始判定。

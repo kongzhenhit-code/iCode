@@ -998,3 +998,43 @@ def test_holdout_error_uses_its_own_round_numbers(tmp_path):
     with pytest.raises(RsiBadRequest, match=r"holdout round 1.*verifier_revision") as exc:
         compete(dev, cards, holdout_dataset=held, holdout_runs=held_cards)
     assert "supports up to" not in str(exc.value)
+
+
+def test_compare_reliability_reveals_exchanged_passes_at_equal_totals(compare_cli, capsys):
+    args = compare_cli()
+    assert rsi.main([*args, "--json"]) == 0
+    raw = capsys.readouterr().out
+    report = json.loads(raw)
+    assert report["independent"]["total_gain"] == 0
+    assert report["independent"]["reliability"] == {
+        "always_to_always": ["x"],
+        "always_to_never": ["r"],
+        "sometimes_to_always": ["q", "s"],
+    }
+    assert report["paired"]["reliability"] == {
+        "always_to_always": ["x"],
+        "never_to_always": ["s"],
+        "never_to_never": ["r"],
+        "sometimes_to_always": ["q"],
+    }
+    assert _PRIVATE not in raw
+    assert rsi.main(args) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "independent.reliability.always_to_never=1" in lines
+    assert "paired.reliability.never_to_always=1" in lines
+
+
+def test_compare_reliability_partitions_cases_without_using_round_order(compare_cli, capsys):
+    args = compare_cli(direct_misses=("sx", "qx", "qr"), wrong=("sx", "qr", "s"))
+    direct = args.index("--baseline-runs") + 1
+    assert rsi.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    moves = report["independent"]["reliability"]
+    assert moves == {"sometimes_to_always": ["q", "s"], "sometimes_to_sometimes": ["r", "x"]}
+    args[direct : direct + 3] = reversed(args[direct : direct + 3])
+    assert rsi.main([*args, "--json"]) == 0
+    reversed_report = json.loads(capsys.readouterr().out)
+    for name in ("independent", "paired"):
+        groups = reversed_report[name]["reliability"]
+        assert groups == report[name]["reliability"]
+        assert sorted(case_id for cases in groups.values() for case_id in cases) == ["q", "r", "s", "x"]

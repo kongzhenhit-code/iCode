@@ -395,6 +395,17 @@ def _get_detail_lines(detail: dict[str, object]) -> list[str]:
     return lines
 
 
+def _gain_lines(report: dict[str, Any]) -> list[str]:
+    lines = []
+    for name in ("independent", "paired"):
+        stats = report[name]
+        lines.append(f"{name}.gain_per_round={','.join(map(str, stats['gain_per_round']))}")
+        lines.append(f"{name}.regressed={len(stats['regressed'])}")
+        lines.append(f"{name}.strict_gain={str(stats['strict_gain']).lower()}")
+        lines.extend(f"{name}.reliability.{move}={len(ids)}" for move, ids in stats["reliability"].items())
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for ``chrys rsi`` / ``icode rsi``."""
     parser = build_parser()
@@ -493,11 +504,7 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
         lines.extend(
             f"{name}={report[name]['passed']}/{report[name]['total']}" for name in ("baseline", "draft", "verified")
         )
-        for name in ("independent", "paired"):
-            stats = report[name]
-            lines.append(f"{name}.gain_per_round={','.join(map(str, stats['gain_per_round']))}")
-            lines.append(f"{name}.regressed={len(stats['regressed'])}")
-            lines.append(f"{name}.strict_gain={str(stats['strict_gain']).lower()}")
+        lines.extend(_gain_lines(report))
         coverage = report["verification"]
         checked = sum(coverage["checked_per_round"])
         lines.append(f"verification.checked={checked}/{report['verified']['total']}")

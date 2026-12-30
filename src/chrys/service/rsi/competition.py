@@ -581,16 +581,31 @@ def _totals(rounds: list[dict[str, bool]]) -> dict[str, Any]:
     }
 
 
+def _pass_frequency(passes: int, rounds: int) -> str:
+    """Describe observed results only, without extrapolating a success probability."""
+    if not passes:
+        return "never"
+    return "always" if passes == rounds else "sometimes"
+
+
 def _difference(before: list[dict[str, bool]], after: list[dict[str, bool]]) -> dict[str, Any]:
     pairs = list(zip(before, after, strict=True))
     gains = [sum(b.values()) - sum(a.values()) for a, b in pairs]
-    changes = {key: sum(b[key] - a[key] for a, b in pairs) for key in before[0]}
+    changes = {}
+    reliability: dict[str, list[str]] = {}
+    for key in sorted(before[0]):
+        old = sum(run[key] for run in before)
+        new = sum(run[key] for run in after)
+        changes[key] = new - old
+        transition = f"{_pass_frequency(old, len(pairs))}_to_{_pass_frequency(new, len(pairs))}"
+        reliability.setdefault(transition, []).append(key)
     regressed = sorted(key for key, gain in changes.items() if gain < 0)
     return {
         "gain_per_round": gains,
         "total_gain": sum(gains),
         "improved": sorted(key for key, gain in changes.items() if gain > 0),
         "regressed": regressed,
+        "reliability": dict(sorted(reliability.items())),
         "strict_gain": min(gains) > 0 and not regressed,
     }
 
