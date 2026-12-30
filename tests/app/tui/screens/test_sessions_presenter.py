@@ -555,6 +555,18 @@ class TestHiddenPromptTier:
         assert "İ" not in snippet
 
 
+def _record_normalizations(monkeypatch) -> list[str]:
+    normalized: list[str] = []
+    search_text = presenter._search_text
+
+    def counting(text: str, query_norm: str, symbols: set[str] | None = None) -> str:
+        normalized.append(text)
+        return search_text(text, query_norm, symbols)
+
+    monkeypatch.setattr(presenter, "_search_text", counting)
+    return normalized
+
+
 class TestRankSearchMatches:
     """The ranking a search across every session pages through: the same rule as the rows, cell matches first."""
 
@@ -568,6 +580,47 @@ class TestRankSearchMatches:
         ]
         assert _ranked(sessions, "  KERNEL ") == ["c-newer", "c-oldest", "p-newest", "p-older"]
         assert _ranked(sessions, "nothing like it") == []
+
+    def test_rank_han_terms_without_normalizing_each_chat_and_workflow_field(self, monkeypatch) -> None:
+        normalized = _record_normalizations(monkeypatch)
+        sessions = [
+            _meta("chat", prompts="İΣ交接清单"),
+            _workflow("flow", input_text="核对交接"),
+            _meta("title", title="交接记录"),
+            _meta("miss", prompts="交 接"),
+        ]
+        assert _ranked(sessions, " 交接 ") == ["title", "chat", "flow"]
+        assert normalized == []
+        assert list(presenter.search_spans("İΣ交接清单", "交接")) == [(2, 4)]
+
+    def test_rank_short_paths_without_folding_exact_hits_or_impossible_prompts(self, monkeypatch) -> None:
+        normalized = _record_normalizations(monkeypatch)
+        exact = "查看 src/目录"
+        miss = "历史记录" * 100
+        sessions = [
+            _meta("chat", prompts=exact),
+            _workflow("flow", input_text="查看 \uff33\uff32\uff23\uff0f目录"),
+            _meta("title", title="Src/目录"),
+            _meta("miss", prompts=miss),
+        ]
+        assert _ranked(sessions, "src/") == ["title", "chat", "flow"]
+        assert exact not in normalized
+        assert miss not in normalized
+
+    def test_rank_mixed_han_paths_still_folds_a_fullwidth_suffix(self, monkeypatch) -> None:
+        normalized = _record_normalizations(monkeypatch)
+        exact = "版本/q4"
+        wide = "版本\uff0f\uff31\uff14"
+        miss = "归档/q4"
+        sessions = [_meta("chat", prompts=exact), _workflow("flow", input_text=wide), _meta("miss", prompts=miss)]
+        assert _ranked(sessions, "版本/Q4") == ["chat", "flow"]
+        assert normalized == [wide]
+
+    def test_rank_preserves_non_keyboard_lowercase_matches(self) -> None:
+        sessions = [_meta("chat", prompts="İzmir"), _workflow("flow", input_text="\N{KELVIN SIGN}ernel")]
+        assert _ranked(sessions, "i\u0307z") == ["chat"]
+        assert _ranked(sessions, "iz") == []
+        assert _ranked(sessions, "kernel") == ["flow"]
 
     def test_search_width_handles_all_keyboard_pairs_and_long_pasted_queries(self) -> None:
         narrow = "".join(chr(code) for code in range(33, 127))
@@ -666,6 +719,11 @@ class TestRankSearchMatches:
         searched: list[str] = []
 
         class Prompt(str):
+            # Ranking checks a literal hit directly. Snippets still need the lowered text.
+            def __contains__(self, key: str, /) -> bool:
+                searched.append(str(self))
+                return super().__contains__(key)
+
             def lower(self) -> str:
                 searched.append(str(self))
                 return super().lower()
