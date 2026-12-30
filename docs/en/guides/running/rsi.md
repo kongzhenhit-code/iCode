@@ -82,6 +82,15 @@ Pass `--profile` instead of `-a` to evaluate a standalone YAML file—useful for
 icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m <model>
 ```
 
+To measure an independent live direct baseline, run the same dataset, profile, model and timeout twice. Use `operations` in both commands or replace it with `all` in both.
+
+```bash
+icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m my-model --baseline-for operations
+icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m my-model --verified operations
+```
+
+`--baseline-for` preserves direct answers and skips verification and extraction. It cannot be combined with `--stub` or `--verified`. The scorecard and each case row record `baseline_for` and `reference_execution_sha256`. Match the latter to the verified evaluation's `execution_sha256`, compare `dataset_sha256`, and check each `cases_sha256` against its own `cases.jsonl`. Use distinct runs and sessions. These runs sample separate drafts, so the score difference includes sampling variation. For paired comparisons, supply only verified runs to `compete`. Omitting the option leaves ordinary direct output unchanged.
+
 Output reports `passed=N/M` and `errored=K`. Cases that hit an external failure or `--timeout` are automatically retried once in a fresh directory, and the second run counts:
 
 - **`errored`**: Model/provider error or workdir setup failure. Counts as not passed; inspect before interpreting the score.
@@ -156,6 +165,14 @@ icode rsi optimize rsi-<id> --agent Code --profile ./base.yaml -m <model>
 ```
 
 > When `--agent` is set, a valid `model.profile_id` bound on the base agent profile takes precedence for case evaluation; `-m` (or the active default model when `-m` is omitted) applies only when the agent has no bound model. Across multiple `optimize` runs on the same task, `run/best.json` is updated on a tie or higher score for comparable runs with the same baseline, when switching baselines within comparable runs, or when moving from stub to live evaluation (a later stub run never overwrites an existing live pointer, even with a different baseline). Before running `install`, check `last_optimize_install_candidate` in `icode rsi get` (reported as `install_candidate` by `optimize`), as it may differ from the latest run's `best_candidate`.
+
+#### Comparing runs after a model change
+
+Live CLI runs with `--verified` record an `execution_sha256` digest in the scorecard and each verification entry. It covers the resolved subject model, selected generation settings such as temperature and reasoning effort, the agent's instructions and declared tools and skills, the verification policy, strictness and the case timeout. Changing only the proposal model does not change this digest. Endpoints, credentials and HTTP headers are excluded. Compare backend versions, external tool implementations and dynamically resolved options separately.
+
+For each declared MCP server, the digest includes its name, transport type, enabled state, tool prefix, prompt and instruction visibility, permitted tools, progressive loading, initially loaded tools and the effective tool result token limit. An explicit default limit matches the implicit default. Zero disables the limit. Tool names are compared as sets. Omitting `allowed_tools` permits all tools, while `[]` permits none. Commands, arguments, environment variables and file paths are excluded. Profiles without MCP keep their existing digests. Replay older MCP runs together and regenerate both sides for a new comparison.
+
+For verified optimization, the best-candidate pointer compares scores only within the same starting profile and baseline execution settings. Changing the subject model or timeout starts a new comparison group. The most recently completed group's best candidate becomes the export target even when an earlier group had a higher score. Returning to an old group starts another comparison. Existing snapshots remain on disk. A pointer without a digest is replaced on the first completed digest-bearing run.
 
 ### 6. Inspect results
 

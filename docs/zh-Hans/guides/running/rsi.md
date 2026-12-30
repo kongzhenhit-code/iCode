@@ -82,6 +82,15 @@ icode rsi eval --task rsi-<id> -a Code -m <model>
 icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m <model>
 ```
 
+要独立测量实时直答基线，请用相同的题集、智能体配置、模型和超时分别评测两次。两条命令都使用 `operations`，也可以都改成 `all`。
+
+```bash
+icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m my-model --baseline-for operations
+icode rsi eval --dataset ./held-out.json --profile ./candidate.yaml -m my-model --verified operations
+```
+
+`--baseline-for` 保留原答，跳过核验和提取，不能与 `--stub` 或 `--verified` 同用。计分卡和每条用例记录均写入 `baseline_for` 和 `reference_execution_sha256`。请核对后者与核验评测的 `execution_sha256` 是否一致，对比两次的 `dataset_sha256`，并用各自的 `cases.jsonl` 校验各自的 `cases_sha256`。两次运行和会话应相互独立。由于两次分别生成答案，分差包含采样波动。如需在同一份原答上配对比较，请仅将核验评测交给 `compete`。省略该选项时普通直答输出保持不变。
+
 命令会输出 `passed=N/M` 和 `errored=K`。环境或模型调用失败以及超时用例会自动重试一次，以第二次结果为准：
 
 - **`errored`**：模型/服务商错误或工作目录准备失败；计入未通过，解读分数前应先排查。
@@ -156,6 +165,14 @@ icode rsi optimize rsi-<id> --agent Code --profile ./base.yaml -m <model>
 ```
 
 > 传入 `--agent` 时，若基线智能体配置绑定了有效的 `model.profile_id`，用例评测始终优先使用该绑定模型；仅在未绑定模型时才使用 `-m` 指定的模型（省略 `-m` 则使用当前默认模型）。同一任务多次运行 `optimize` 时，`run/best.json` 会在同类且同基线的运行打平或更高分时更新，在同类运行更换基线或从模拟切换到真实评测时也会被替换（已有真实评测结果时，后续模拟运行即使换了基线也不会覆盖原指针）；执行 `install` 前请核对 `icode rsi get` 中的 `last_optimize_install_candidate`（对应 `optimize` 输出中的 `install_candidate`，未必等于最近一次运行的 `best_candidate`）。
+
+#### 更换模型后如何比较结果
+
+实时命令使用 `--verified` 时，计分卡和逐题核验记录会写入 `execution_sha256`。摘要涵盖解析后的答题模型、温度与推理强度等常用生成参数、智能体指令及声明的工具和技能、核验策略、严格模式和单题超时。仅更换提案模型不会改变摘要。服务地址、凭据和 HTTP 请求头不参与计算。后端版本、外部工具实现和动态选项仍需另行核对。
+
+对于每个声明的 MCP 服务，摘要还包括名称、传输类型、启用状态、工具名前缀、提示与指令的可见性、允许使用的工具、渐进加载开关、初始加载的工具和实际生效的工具返回内容词元上限。显式指定默认上限与省略该项等价，填 0 表示不限制。工具名按集合比较。省略 `allowed_tools` 表示允许全部工具，`[]` 表示不允许任何工具。命令、参数、环境变量和文件路径不参与计算。未配置 MCP 的档案沿用原摘要。旧版 MCP 记录可单独成组回放，发起新对比时请重新评测双方。
+
+核验优化只在起始配置和基线执行设置相同的情况下比较历次最高分。换答题模型或改超时后重新开始比较。即使上一次设置分数更高，默认也导出最新完成的这一组的最优候选。切回旧设置时也会重新开始比较，历史快照保留在磁盘。首次完成带摘要的优化后会替换没有摘要的旧指针。
 
 ### 6. 查看结果
 

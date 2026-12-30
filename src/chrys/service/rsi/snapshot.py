@@ -225,12 +225,14 @@ def maybe_update_best_pointer(
     kind: str,
     base: str,
     policy: str | None = None,
+    execution_sha256: str | None = None,
 ) -> bool:
     """Write ``best.json`` only when this run should replace the previous best.
 
     Scores are compared only between runs of the same kind that started from
     the same base profile (*base*: :func:`profile_fingerprint` of the run's
-    baseline). A live run always replaces a stub pointer and a stub run never
+    baseline) and the same verified execution settings. Changing those settings
+    starts a new comparison group, just like changing the baseline. A live run always replaces a stub pointer and a stub run never
     replaces a live one; within one kind, a run from a different base replaces
     the pointer (the latest base wins), and a run from the same base must score
     at least as high (ties update the pointer). A pointer written before the
@@ -252,7 +254,11 @@ def maybe_update_best_pointer(
             if kind != existing_kind:
                 if existing_kind == "live":
                     return False
-            elif existing.get("base") == base and score < existing_score:
+            elif (
+                existing.get("base") == base
+                and existing.get("execution_sha256") == execution_sha256
+                and score < existing_score
+            ):
                 return False
     write_json_atomic(
         path,
@@ -263,6 +269,7 @@ def maybe_update_best_pointer(
             "kind": kind,
             "base": base,
             **({"verification_policy": policy} if policy else {}),
+            **({"execution_sha256": execution_sha256} if execution_sha256 else {}),
         },
     )
     return True
