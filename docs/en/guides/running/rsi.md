@@ -110,6 +110,8 @@ Local solvers also accept structured JSON. This example receives ten units and s
 {"schema":"stock_v1","customers":["P","Q"],"rows":["1 K:7:10 2 1","2 - 3 1"]}
 ```
 
+With `optimize --verified`, a candidate must improve the full-suite score and pass every case the current best profile passed in this run. This includes gains from earlier epochs. In `--json` output, each completed full-suite comparison lists lost case IDs in `epochs[].regressed_case_ids`. An empty list means no losses. A rejected candidate cannot replace the current best.
+
 Each policy has its own best-candidate pointer. Use the same `--verified` option on `install` to export that profile. YAML contains only the profile. Continue to enable checks explicitly in RSI commands. Normal chat is unchanged.
 
 #### Compare policies on the same drafts
