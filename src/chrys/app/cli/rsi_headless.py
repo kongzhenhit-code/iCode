@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from chrys.foundation.config.settings import Settings
@@ -23,6 +24,7 @@ from chrys.service.rsi.case_runner import (
     CaseErrorCause,
     CaseRunner,
     CaseRunResult,
+    SessionUsage,
     StubCaseRunner,
     case_sessions_dir,
 )
@@ -76,8 +78,15 @@ class HeadlessCaseRunner:
             surface=SessionSurface.CLI,
             auto_memory_host=False,
         )
-        if self.model_registry is not None:
-            host.engine.pin_model_profile()
+        try:
+            if self.model_registry is not None:
+                host.engine.pin_model_profile()
+            outcome = await self._run_prompt(case, workdir, host)
+            return replace(outcome, session_usage=_session_usage(host))
+        finally:
+            await host.shutdown()
+
+    async def _run_prompt(self, case: RsiCase, workdir: Path, host: ChrysSessionHost) -> CaseRunResult:
         started = time.monotonic()
         try:
             result = await host.run_until_final(case.prompt, timeout=self.timeout)
@@ -96,8 +105,21 @@ class HeadlessCaseRunner:
             return _failed(case, workdir, str(exc) or type(exc).__name__, cause=_cause_of(exc.event))
         except Exception as exc:
             return _failed(case, workdir, str(exc) or type(exc).__name__, cause="environment")
-        finally:
-            await host.shutdown()
+
+
+def _session_usage(host: ChrysSessionHost) -> SessionUsage | None:
+    # The last window may contain local estimates. The cumulative counters are updated
+    # before publishing events and include any usage already charged to this session.
+    meta = host.engine.session.runtime_meta
+    counts = (meta.total_session_input_tokens, meta.total_session_output_tokens, meta.total_session_tokens)
+    cache = meta.total_session_cache_hit_tokens
+    if any(type(n) is not int or n < 0 for n in counts):
+        return None
+    if cache is not None and (type(cache) is not int or cache < 0):
+        cache = None
+    if not meta.last_usage_details and not any(counts) and cache is None:
+        return None
+    return SessionUsage(*counts, cache_hit_tokens=cache)
 
 
 # Failures the agent's own conversation causes: what it sent, not where it ran.

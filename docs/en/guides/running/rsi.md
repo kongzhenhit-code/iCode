@@ -259,6 +259,28 @@ icode rsi delete rsi-<id>
 
 Evaluation artifacts are written to `eval-<id>/scorecard.json` and `cases.jsonl` under the output directory.
 
+### Read session token usage
+
+For each attempt, headless evaluation takes one snapshot of the session counters before shutdown, even after an error or timeout. In `cases.jsonl`, `session_usage_attempts` follows attempt order. A `null` slot indicates missing data. A row with no observations omits this field. The scorecard omits `session_usage` when the whole suite lacks observations. Older files may also omit both fields.
+
+In `session_usage`, check `observed_attempts` and `missing_attempts` before comparing totals. The sums of `input_tokens`, `output_tokens` and `total_tokens` cover the observed attempts, including failed ones. A provider may report only a total. In that case the input and output counters can both be zero even when the total is positive. `cache_hit_tokens` counts cached input already included in usage. Zero means a reported zero. It is `null` when no attempt reported cache hits. `cache_reported_attempts` counts attempts with cache data. When some attempts lack cache data, the sum includes only known cache reads. It cannot establish the total charge.
+
+These counters cover calls reported to the case session, including any child calls it recorded. Separate route extraction and proposal calls are outside that session. A provider may omit usage for some calls. An optimization scorecard covers its selected case records only. Use provider records for billing.
+
+### Check model HTTP traffic
+
+One case attempt can involve several model requests. In `cases.jsonl`, `model_http_attempts` lists the counts for each attempt in order, including a failed first run. `prepared` counts requests prepared by the model client, including SDK retries, redirects and polls. `headers_received` counts responses with headers, including HTTP errors. A request can time out without reaching the provider. Receiving headers does not establish that a response finished.
+
+The counts cover observed model traffic during the case run, including route extraction. They exclude separate optimizer proposals. An unobserved attempt has a `null` slot. Rows and suites with no observations omit the corresponding field, as do older runs. In `scorecard.json`, `model_http` sums both counters and reports `observed_attempts` and `missing_attempts`. Use the counts to investigate repeated requests. Multiple requests can also reflect normal tool use. Only the provider can confirm charges.
+
+### Count extraction attempts across retries
+
+Read `verification_extra_calls` in each scorecard to count how often the verifier invoked route extraction, including failed attempts. For example, a timeout followed by a successful extraction costs two attempts. The judged answer still has `verification.extra_calls = 1`. A failed run may have no judged answer.
+
+In `cases.jsonl`, `verification_attempts` lists each attempt's policy, solver, reason and extra calls in order. A `null` entry means that attempt produced no verification trace. Local verification records zero extra calls. Rows and suites without any trace omit the corresponding field. Older files also omit it, so a missing total is unknown.
+
+This count excludes draft generation, client-internal retries and token charges. Client setup can fail before a request reaches the provider. Use provider records for billing. `compete` cross-checks these counts when present and still excludes retried cases.
+
 ## Compare candidates on held-out cases
 
 In this fork, `playground/rsi/general-zh/` includes six sample cases and a standalone comparison script. Use the same frozen dataset and model for both profiles. Pass the resulting scorecards to `python3 playground/rsi/general-zh/compare.py BASE/scorecard.json NEW/scorecard.json`. A candidate qualifies for review only if it solves at least one more case, loses none and stays within the retry budget. To limit edits in later rounds, add `--snapshot CANDIDATE_DIR --epochs 4` for a four-round run. See the README in that directory for limitations. This check never installs a profile.

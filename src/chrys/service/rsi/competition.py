@@ -99,6 +99,27 @@ def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
     return draft
 
 
+def _check_verification_costs(card: dict[str, Any], rows: dict[str, dict[str, Any]]) -> None:
+    """Only single-attempt rows can enter a competition. Older runs have neither cost field."""
+    if "verification_extra_calls" not in card and all("verification_attempts" not in row for row in rows.values()):
+        return
+    calls = 0
+    for row in rows.values():
+        attempts = row["verification_attempts"]
+        _require(isinstance(attempts, list) and len(attempts) == 1, "Expected exactly one verification attempt")
+        trace = row["verification"]
+        _require(isinstance(attempts[0], dict), "Missing verification attempt")
+        _match(
+            attempts[0],
+            policy=trace["policy"],
+            solver=trace["solver"],
+            reason=trace["reason"],
+            extra_calls=trace["extra_calls"],
+        )
+        calls += trace["extra_calls"]
+    _match(card, verification_extra_calls=calls)
+
+
 def _replay(case: RsiCase, row: dict[str, Any], summary: dict[str, Any]) -> _Replay:
     trace = row["verification"]
     _match(trace, policy="all")
@@ -151,6 +172,7 @@ def _round(
         replayed[case.case_id] = _replay(case, row, summaries[case.case_id])
     passed = sum(item.passed["all"] for item in replayed.values())
     _match(card, passed=passed, score=passed / dataset.sample_count)
+    _check_verification_costs(card, rows)
     return bound, replayed
 
 

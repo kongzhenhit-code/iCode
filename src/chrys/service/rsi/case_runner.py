@@ -45,6 +45,16 @@ class Verification:
 
 
 @dataclass(slots=True, frozen=True)
+class SessionUsage:
+    """Observed cumulative token counters for one fresh case session."""
+
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    cache_hit_tokens: int | None = None
+
+
+@dataclass(slots=True, frozen=True)
 class CaseRunResult:
     """Outcome of executing one case prompt in an isolated workdir."""
 
@@ -57,6 +67,7 @@ class CaseRunResult:
     """Meaningful only when ``error`` is set."""
 
     verification: Verification | None = None
+    session_usage: SessionUsage | None = None
 
     @property
     def ok(self) -> bool:
