@@ -119,6 +119,10 @@ class VerifiedRunner:
             return finish("route", "extract_timeout", calls=1)
         except Exception:
             return finish("route", "extract_error", calls=1)
+        # Reasoning-only replies have no visible text. Treat missing output as
+        # a failed call so recovery cannot earn a candidate an artificial gain.
+        if not raw or raw.isspace():
+            return finish("route", "extract_error", calls=1)
         try:
             spec = _decode(raw)
             if not validate_route_source(prompt, spec):

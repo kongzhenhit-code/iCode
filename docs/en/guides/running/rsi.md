@@ -95,6 +95,8 @@ Output reports `passed=N/M` and `errored=K`. Cases that hit an external failure 
 
 Use `--verified` with live `eval` or `optimize --agent`. The agent drafts an answer first. A bounded local solver can replace its text after checking the problem constraints. The judge runs after selection. No model-generated program is executed. Changes to files or other tool side effects are outside the scope of text correction.
 
+If route extraction returns an empty reply, only whitespace or only hidden reasoning, `eval` keeps the draft and records `extract_error`. `compete` rejects that round. During optimization, RSI retries the entire case once. A second extraction failure stops the baseline or leaves the candidate comparison inconclusive. An explicit `{}` declines extraction and lets RSI score the draft without a retry.
+
 | Option | Coverage |
 |---|---|
 | No option | Keep the live answer |
