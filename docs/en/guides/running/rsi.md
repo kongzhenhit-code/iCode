@@ -124,9 +124,102 @@ done
 icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.json --json
 ```
 
-`compete` needs at least two complete `--verified all` runs. Keep each scorecard beside its original `cases.jsonl`, which contains prompts, model drafts, solver decisions and possibly route inputs. Keep private records local. Only declarative text checks are supported. Scripts, file checks, repeated sessions and retries are rejected.
+Use one verifier revision across every verified round, including the holdout. If present, `verifier_revision` must agree on the scorecards and every case, even if no answer was changed. Historical runs with no revision may be replayed together unless the observed solver dispatch or grammar markers conflict. These checks cannot prove the identity of an unversioned verifier. Independent direct answers carry no verifier revision.
+
+If a round fails verification, use the group and 1-based round number in the error to locate its scorecard in argument order. For example, `holdout round 2` means the second holdout scorecard. For a newer revision or different solver dispatch, use the original verifier build with unmodified evidence. Unversioned records cannot identify their exact build.
+
+Both `compete` and `compare` reject tasks with `workdir` seeds. A dataset digest covers the declared path, not the contents that the agent actually saw. Ordinary evaluation still supports these tasks.
+
+By default, `compete` needs at least two complete `--verified all` runs. Keep each scorecard beside its original `cases.jsonl`, which contains prompts, model drafts, solver decisions and possibly route inputs. Keep private records local. Only declarative text checks are supported. Scripts, file checks, repeated sessions and retries are rejected.
 
 The command scores four fixed policies on shared drafts and chooses one for the full dataset. A winner must beat direct answers in every round without reducing any case's pass count. Rank by worst round gain, total gain, fewer extra calls, then simpler coverage. If no policy qualifies, the result is `direct`. Inspect `diagnostics` for corrections, introduced errors and remaining failures by reason. Legacy results have `evidence_bound=false` and cannot be mixed with digest-bound runs. Keep different models and profiles separate. Run the recommended policy again on independent held-out examples before adoption. No profile is installed automatically.
+
+To avoid extra model calls for route extraction, use `--verified operations` on **every** `eval` run, including any holdout, and pass it to `compete` too. The model still generates drafts. The verifier runs locally and leaves route drafts untouched. Replay compares only `direct` and `operations` under the same eligibility rules. Mixing policies is rejected.
+
+```bash
+for round in 1 2 3; do
+  icode rsi eval --dataset ./dev.json --profile ./agent.yaml -m my-model \
+    --verified operations --out "../local-$round" --json
+done
+icode rsi compete --verified operations --dataset ./dev.json --runs ../local-{1,2,3}/eval-*/scorecard.json --json
+```
+
+To confirm an `all` run, repeat the first evaluation loop on fresh questions in `./holdout.json` with `--out "../held-$round"`. Keep the model and profile fixed. Supply both holdout flags together.
+
+```bash
+icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.json \
+  --holdout-dataset ./holdout.json --holdout-runs ../held-{1,2,3}/eval-*/scorecard.json --json
+```
+
+Each dataset needs at least two complete runs with both digests and the same verification policy. Use distinct dataset IDs, run IDs and session IDs. The command rejects shared prompts after Unicode normalization, case folding and whitespace cleanup. For JSON objects with a string `schema` and no fractional or exponential numbers, it also checks the parsed content. Changing indentation, reordering object keys or escaping characters cannot turn a development task into a fresh holdout. Duplicate keys and unsupported numbers leave only the text check.
+
+For tables that pass input validation, reordering `rows` in `stock_v1`, `queue_v1`, `parallel_v1` or `ledger_v1`, or changing the whitespace between row fields, counts as reuse. Ledger columns can also move together with their corresponding cells. Swapping only the headings can change the task. In `selection_v1`, only the order of `items` is ignored. The check preserves duplicate rows and other array order, including customer lists, capacity vectors and tie-break priorities. It checks the input structure and ordering keys only. It does not determine whether a feasible solution exists or whether every group can fill its requested ranking. Check paraphrases yourself.
+
+For `parallel_v1` JSON, jobs with identical priority and arrival time are ordered by unique numeric ID. Work intervals stay in their declared order. Duplicate IDs, padded numbers and custom dispatch rules disable this row comparison. In `queue_v1`, a tie on both priority and arrival is ambiguous, so those rows retain their order. Leading zeros on valid queue priorities and durations do not create new tasks.
+
+For Chinese resource selection, reordering items under identical instructions counts as reuse. When the installed parser recognizes CSV and Markdown, the same items in whitespace, CSV or Markdown layouts also count as one task. The check preserves the original rule lines, including resource names and constraints, and matches each identifier to all its values. It accepts at most 18 items and 16,384 characters. Check rewritten rules and conversions between Chinese and JSON manually.
+
+If any scorecard or case verification includes `execution_sha256`, every scorecard and verification in both groups must carry the same 64 lowercase hexadecimal digits. The report includes this digest once. Older runs that all omit it still work together. For those runs, check the model, profile, reasoning settings and timeout manually.
+
+The holdout compares only `development_winner` with `direct`. The final `winner` keeps the choice only if it beats `direct` every round and no case passes fewer times. Otherwise the result is `direct`, with no second selection. See `holdout.status` (`confirmed`, `rejected` or `no_candidate`) and `holdout.blocked_by`. Both `policies` and `holdout.policies` report passes per round, total extra calls and the number of cases passing every round (`passed_all_rounds`).
+
+Optionally add `--max-extra-calls-per-round N` to either `compete` command. Use a non-negative integer, for example `0` to allow only policies that need no extra model calls for verification. The limit applies to each replayed round separately. With a limit of `1`, counts of `[1, 1]` fit and `[2, 0]` exceed the limit. The report includes `extra_calls_per_round` for each policy and adds `extra_call_budget_exceeded` to `blocked_by` when applicable.
+
+Over-budget policies cannot win on the development set. If the selected policy exceeds the limit on the holdout, the final choice falls back to `direct` without another selection. This option only filters policies during offline replay. It does not restrict live `eval` requests or measure tokens or fees. Omit it for the original ranking and report format.
+
+#### Compare fresh direct runs with verified runs
+
+With an evaluator supporting `--baseline-for`, collect at least two independent direct runs and as many verified runs. Use the same dataset, agent, model, timeout and policy (`operations` or `all`). Set the order before looking at scores. For example, collect A1 and A2 with `eval --baseline-for operations` and B1 and B2 with `eval --verified operations`. Pass each scorecard next to its original case records in round order.
+
+```bash
+icode rsi compare --dataset ./dev.json --baseline-runs A1/scorecard.json A2/scorecard.json \
+  --verified-runs B1/scorecard.json B2/scorecard.json --json
+```
+
+`independent` measures B against A. `paired` measures B against its own unverified drafts. A repair on the same draft can coincide with no gain over fresh direct runs. The report shows passes, one-based `perfect_rounds`, per-round extra verification calls and case IDs with a net increase or decrease in passes. `strict_gain` requires more passes every round and no net case regressions. A tie at full marks still fails this test.
+
+If any run records session usage, `compare` adds `session_usage.baseline` and `session_usage.verified` in round order. A draft and its verified answer share one session. Read `observed_attempts` and `missing_attempts` before comparing token sums. A completely unmetered round shows `null` for token counts (`unknown` in text). A provider may report only `total_tokens`, so it can differ from `input_tokens` plus `output_tokens`. The cache subtotal covers only `cache_reported_attempts`. A reported zero is distinct from an unknown count. These counters do not establish the full bill.
+
+`session_usage.input_pairs_per_round` matches case IDs within each pair of rounds. `comparable` counts pairs with positive input counts on both sides. `different` counts unequal values among them, even when round totals agree. `unknown` counts the remaining pairs, including zero inputs that may indicate a missing breakdown. Token counts alone cannot establish whether model inputs were identical.
+
+If any run records model HTTP activity, `model_http.baseline` and `model_http.verified` show each round’s `observed_attempts` and `missing_attempts`. The subtotals count requests prepared by the client (`prepared`) and responses with headers (`headers_received`), including HTTP errors. A round with no observations shows `null` (`unknown` in text) for both. Zero headers after a recorded request is a measured zero.
+
+`model_http.pairs_per_round` counts case IDs observed on both sides (`comparable`) and all remaining IDs (`unknown`). Among comparable pairs, `different_prepared` and `different_headers_received` count cases with unequal values, even when the round totals match. A single case attempt can involve several model calls, redirects or retries. These counts cannot establish retry counts, completed responses or charges.
+
+`compare` and `compete` validate any usage claims against the digest-bound single-attempt records, including holdout runs. Inconsistent evidence is rejected. Usage does not affect scores or rankings. By default, reports keep their original format if no run includes usage.
+
+You can repeat `--baseline-runs`, `--verified-runs`, `--runs` and `--holdout-runs`. Each flag collects all its paths in the order supplied. For example, `--runs A --runs B C` means `--runs A B C`. Every round counts, and duplicate runs are rejected.
+
+To require complete HTTP evidence, add `--max-model-http-per-case N` to `compare` or `compete`. Use a positive integer. For example, `--max-model-http-per-case 3` accepts up to three prepared requests per case in every round, including those without response headers. The check covers both direct and verified runs in `compare`, and development and any holdout runs in `compete`. A missing observation or a single case over the limit rejects the entire report. No case is dropped and no alternative policy is selected.
+
+A successful report shows the limit (`max_model_http_per_case`) and the highest recorded count for one case in one round (`peak_model_http_per_case`). This offline check cannot stop live requests or prevent charges.
+
+`pairing_sensitivity` checks whether the order of independent runs matters. For each possible one-to-one pairing, consider its smallest round gain. `worst_gain_lower_bound` and `worst_gain_upper_bound` give the lowest and highest such values. For example, with A passing 2 and 3 cases and B passing 3 and 4, the observed gains are +1 and +1. The bounds are 0 and 1, so another order can produce a tie.
+
+`round_gain_depends_on_order` is true when only some pairings give a positive gain in every round. A net case regression blocks strict gain in every order. `strict_gain_for_all_pairings` and `strict_gain_depends_on_order` tell you whether all or only some pairings satisfy the full rule. The report keeps your original order and `independent.strict_gain`. Each draft stays paired with its own verified answer.
+
+Use `independent.reliability` to tell whether a higher score also means more repeatable results. Each case appears once, grouped by its pass frequency before and after verification. `always`, `sometimes` and `never` describe only the supplied rounds. For example, `always_to_never` lists cases that passed every independent baseline run and failed every verified run. Check `paired.reliability` to compare the original drafts with their own verified answers. Text output shows counts for observed transitions. Use `--json` for sorted case IDs. These groups do not change the gain or selection criteria.
+
+`leave_one_out` drops one case from every round at a time, keeping the original order and the full report unchanged. IDs with identical prompt text are omitted together. Case and whitespace matter. Every remaining ID retains its own regression check. For both `independent` and `paired`, `all_rounds_positive_count` counts omissions that leave a positive gain in every round. `no_regression_count` counts omissions with no net loss on any remaining case. `strict_gain_count` counts omissions satisfying both conditions.
+
+`leave_one_out.independent.strict_gain_for_all_pairings_count` counts omissions that preserve a strict gain under every one-to-one pairing of the independent rounds. After each omission, the lowest verified pass count must exceed the highest direct pass count and no remaining case may regress in total. For example, direct scores of 1 and 2 against verified scores of 2 and 3 win in the original order. Swapping the rounds allows a tie, so this omission does not count. The diagnostic leaves the original verdict unchanged.
+
+`strict_gain_for_all_omissions` means every omission passes. `strict_gain_lost` means the full comparison passed but dropping at least one case breaks the win. For example, three successful omissions out of four mean one case is essential to that win, however many times it was sampled. With fewer than two distinct prompts, `omissions` is zero and both results are `null`.
+
+When several distinct prompts encode the same validated table, `protocol_leave_one_out` repeats the check with all versions of each table omitted together. `exact_prompts` counts distinct prompt strings and `groups` counts the resulting groups. For example, two row orders of one schedule plus an unrelated prompt give three exact prompts and two groups. If only the schedule benefits, dropping either copy alone can hide the loss of the gain when both copies are dropped.
+
+This additional check covers Chinese resource selection and the table rules above for `stock_v1`, `queue_v1`, `parallel_v1`, `ledger_v1` and `selection_v1`. Free text, unknown schemas and invalid tables still require exact text matches. Each remaining case ID keeps its own regression check. With one group left before omissions, `omissions` is zero and both results are `null`. The section appears only if grouping reduces the number of distinct prompts. Scores and `leave_one_out` stay unchanged.
+
+Comparison requires matching execution and dataset digests, distinct run and session IDs, and complete single-attempt records with declarative text checks. Plain evaluations lack the required metadata. Digests check consistency but cannot establish sampling independence. This offline report neither selects a policy nor establishes statistical significance. A valid comparison exits successfully even with regressions. Keep case IDs and reports private as appropriate.
+
+Read `verification.checked_per_round` and `changed_per_round` alongside the scores. A solver can check a correct answer without changing it. Unrecognized prompts and unsuccessful route extractions are listed under `unchecked_by_reason`. `corrected` and `introduced` count transitions between failing and passing answers on the same drafts. When no answer changed, a higher independent score cannot be attributed to verification.
+
+Read `attribution` to check what accounts for a positive independent score difference in each round. The same difference can be computed two ways.
+
+- Add `draft_gain_per_round` (draft passes minus independent baseline passes) to `corrected_per_round` minus `introduced_per_round`. The last two terms give the same-draft gain.
+- Add `checked_gain_per_round` and `unchecked_gain_per_round`. Both compare final passes with baseline passes for the same cases, grouped by whether verification completed **in that round**.
+
+`unchecked_decisive_rounds` lists rounds where the independent gain was positive but the checked cases alone tied or lost. For example, two repairs can bring checked cases up to a tie while one better unchecked draft accounts for the entire independent gain. `gain_without_net_correction_rounds` lists independent wins where corrections did not outnumber new errors. Both lists use one-based round numbers. These diagnostics leave `strict_gain` unchanged and do not establish a causal effect or generalization.
 
 ### 5. Run gated optimization
 

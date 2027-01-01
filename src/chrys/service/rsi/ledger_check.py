@@ -186,6 +186,10 @@ def _read(prompt: str) -> dict[str, object]:
         obj = json.loads(prompt, object_pairs_hook=_unique)
     except RecursionError as exc:
         raise ValueError("Excessive nesting") from exc
+    return _ledger_protocol(obj)
+
+
+def _ledger_protocol(obj: object) -> dict[str, object]:
     keys = {"schema", "columns", "rows", "actions", "statuses", "group_order", "customer_order", "top_k"}
     if not isinstance(obj, dict) or obj.get("schema") != "ledger_v1" or obj.keys() - {"output"} != keys:
         raise ValueError("Unknown ledger protocol")
@@ -198,7 +202,33 @@ def _number(s: str) -> int:
     return int(s)
 
 
-def _totals(spec: dict[str, object]) -> dict[str, dict[str, int]]:
+def _rank_order(spec: dict[str, object]) -> tuple[dict[str, int], dict[str, int], int]:
+    groups = {name: i for i, name in enumerate(_names(spec["group_order"], 128))}
+    customers = {name: i for i, name in enumerate(_names(spec["customer_order"], 512))}
+    k = spec["top_k"]
+    if type(k) is not int or not 1 <= k <= len(customers):
+        raise ValueError("Invalid top K")
+    return groups, customers, k
+
+
+def validate_ledger_table(data: dict[str, object]) -> None:
+    """Check the ledger input and reject conflicting versions without ranking any customers."""
+    spec = _ledger_protocol(data)
+    _layout(spec.get("output", _DEFAULT))
+    _rank_order(spec)
+    _records(spec)
+
+
+def _record_fields(columns: list[str], row: object) -> dict[str, str]:
+    if not isinstance(row, str):
+        raise ValueError("Expected one whitespace-separated record")
+    fields = dict(zip(columns, row.split(), strict=True))
+    if not all(re.fullmatch(_NAME, fields[key]) for key in ("id", "group", "customer")):
+        raise ValueError("Invalid identifier")
+    return fields
+
+
+def _records(spec: dict[str, object]) -> tuple[str, str, list[tuple[str, str, str, int, str]]]:
     columns = _names(spec["columns"], len(_COLUMNS))
     if set(columns) != set(_COLUMNS):
         raise ValueError("Unsupported columns")
@@ -210,12 +240,8 @@ def _totals(spec: dict[str, object]) -> dict[str, dict[str, int]]:
     versions = {}
     latest: dict[str, int] = {}
     for row in rows:
-        if not isinstance(row, str):
-            raise ValueError("Expected one whitespace-separated record")
-        fields = dict(zip(columns, row.split(), strict=True))
+        fields = _record_fields(columns, row)
         key, group, name = fields["id"], fields["group"], fields["customer"]
-        if not all(re.fullmatch(_NAME, value) for value in (key, group, name)):
-            raise ValueError("Invalid identifier")
         action, status = fields["action"], fields["status"]
         if action not in (credit, debit) or status not in (accepted, rejected):
             raise ValueError("Unrecognized action or status")
@@ -224,9 +250,13 @@ def _totals(spec: dict[str, object]) -> dict[str, dict[str, int]]:
         if versions.setdefault((key, version), entry) != entry:
             raise ValueError("Conflicting rows for one version")
         latest[key] = max(version, latest.get(key, version))
+    return credit, accepted, [versions[pair] for pair in latest.items()]
+
+
+def _totals(spec: dict[str, object]) -> dict[str, dict[str, int]]:
+    credit, accepted, records = _records(spec)
     totals: dict[str, dict[str, int]] = {}
-    for pair in latest.items():
-        group, name, action, amount, status = versions[pair]
+    for group, name, action, amount, status in records:
         if status == accepted:
             net = totals.setdefault(group, {})
             net[name] = net.get(name, 0) + (amount if action == credit else -amount)
@@ -239,11 +269,7 @@ def solve_ledger(prompt: str, draft: str) -> tuple[str, str]:
         raise ValueError("Invalid or oversized input")
     spec = _read(prompt)
     layout = _layout(spec.get("output", _DEFAULT))
-    groups = {name: i for i, name in enumerate(_names(spec["group_order"], 128))}
-    customers = {name: i for i, name in enumerate(_names(spec["customer_order"], 512))}
-    k = spec["top_k"]
-    if type(k) is not int or not 1 <= k <= len(customers):
-        raise ValueError("Invalid top K")
+    groups, customers, k = _rank_order(spec)
     totals = _totals(spec)
     if not totals or totals.keys() != groups.keys():
         raise ValueError("Missing or unexpected group")

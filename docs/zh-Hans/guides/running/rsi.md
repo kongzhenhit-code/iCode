@@ -124,9 +124,102 @@ done
 icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.json --json
 ```
 
-`compete` 需要至少两轮完整的 `--verified all` 运行，以及每份计分卡旁的 `cases.jsonl`。只接受声明式文本检查，拒绝脚本、文件检查、重复会话和重试。保留 `cases.jsonl` 时注意其中含题面、模型原答、核验结果和可能的路线参数。避免发布私有数据。
+所有核验轮次和保留集必须使用同一版核验规则。若评分卡带有 `verifier_revision`，每条核验记录都必须带有相同版本，包括未修改原答的记录。旧记录可以单独成组回放，但同题实际分派或规则标记有冲突时会被拒绝。这些检查无法证明未标版本的核验器完全一致。独立直答不带核验版本。
+
+某轮核验失败时，可按错误中的分组和轮号找到对应的评分卡。轮号从 1 开始，按命令行传入顺序计算。例如，`holdout round 2` 表示第二份保留集评分卡。若记录版本较新或求解器选择不一致，请保留原始记录，使用生成它的核验器版本回放。无版本标记的旧记录无法确定具体构建版本。
+
+`compete` 和 `compare` 均拒绝带 `workdir` 的任务。数据集摘要只包含所声明的路径，无法确认模型运行时实际读取的文件内容。普通评测仍支持这些任务。
+
+默认情况下，`compete` 需要至少两轮完整的 `--verified all` 运行，以及每份计分卡旁的 `cases.jsonl`。只接受声明式文本检查，拒绝脚本、文件检查、重复会话和重试。保留 `cases.jsonl` 时注意其中含题面、模型原答、核验结果和可能的路线参数。避免发布私有数据。
 
 程序固定直接作答、只核验运营题、只核验路线和全部核验四套策略，用相同原答分别计分。程序按整套题选择一个策略，不按单题挑选答案。每轮总通过数都高于原答、且无单题累计通过次数下降才可胜出。优先比较最差一轮的增益，再比较总增益、额外模型调用量和策略复杂度。没有合格策略时返回 `direct`。输出中的 `diagnostics` 按实际核验结果汇总纠错、误改和剩余错误。旧计分卡没有文件摘要时 `evidence_bound` 为假，不能与带摘要的轮次混用。不同模型、配置和数据来源应分别评估。最后用独立保留题重新运行胜出的策略。此命令只给出建议，不自动安装。
+
+如需避免路线提取的额外模型调用，请在开发集和保留集的**每一轮** `eval` 以及 `compete` 命令中都指定 `--verified operations`。模型仍会生成原答，核验在本地执行，路线题保留原答。回放只比较 `direct` 和 `operations`，沿用相同的胜出条件，不接受不同核验策略的记录混用。
+
+```bash
+for round in 1 2 3; do
+  icode rsi eval --dataset ./dev.json --profile ./agent.yaml -m my-model \
+    --verified operations --out "../local-$round" --json
+done
+icode rsi compete --verified operations --dataset ./dev.json --runs ../local-{1,2,3}/eval-*/scorecard.json --json
+```
+
+如需复核 `all` 记录的选择结果，用同一模型和配置对全新的 `./holdout.json` 重复第一段评估循环，输出目录改成 `--out "../held-$round"`。然后同时传入两个保留集参数。
+
+```bash
+icode rsi compete --dataset ./dev.json --runs ../eval-{1,2,3}/eval-*/scorecard.json \
+  --holdout-dataset ./holdout.json --holdout-runs ../held-{1,2,3}/eval-*/scorecard.json --json
+```
+
+每组至少需要两轮带有两项摘要的完整评测记录，两组的核验策略必须相同。数据集、运行和会话 ID 均不可跨组复用。程序会对题面进行 Unicode 规范化、忽略大小写并合并多余空白，拒绝两组之间重复的题面。对含字符串 `schema` 字段、数字只用整数表示的 JSON 对象，程序还会比较解析后的内容。改变缩进、调整对象键顺序或使用字符转义都不能使开发题变为新题。包含重复键或不支持的数字时只做文本检查。
+
+对于通过输入校验的表格，打乱 `stock_v1`、`queue_v1`、`parallel_v1` 或 `ledger_v1` 的 `rows` 行序、改变行内字段间的分隔空白，仍算重复。台账的列名与每行对应数据一起移动也算重复，单独调换列名可能改变题意。`selection_v1` 只忽略 `items` 的排列顺序。检查保留重复行次数和其他数组的顺序，包括客户列表、容量向量、同分优先级等。此步骤只检查输入结构和排序键，无法判断是否存在可行解或各组最终名单能否填满。语义相同的改写仍需人工排查。
+
+在 `parallel_v1` JSON 中，优先级与到达时间均相同的工单按唯一数字编号决定先后，工作时段保留声明顺序。编号重复、数字补零或另加派单规则时不做行重排比较。`queue_v1` 的优先级和到达时间同时相同会导致顺序不明确，此时保留原行序。合法的优先级和工时数字加前导零仍是同一道排队题。
+
+中文资源组合选择题在相同规则下调换项目行序仍算重复。若当前解析器支持 CSV 和 Markdown，空白分隔、CSV 和 Markdown 三种表格中的相同项目也算同一道题。检查保留逐行规则原文，包括资源名称和约束，按代号比对每个项目的全部数值。最多检查 18 个项目、16,384 个字符。改写规则或在中文与 JSON 之间转换的题目仍需人工复核。
+
+如果任一计分卡或单题核验记录带有 `execution_sha256`，两组所有计分卡和每题核验记录都必须包含相同的 64 位小写十六进制摘要。报告只列出一次该摘要。全部省略该字段的旧记录仍可一起比较，此时请手动核对答题模型、配置、推理强度和超时设置。
+
+保留集只比较开发集选出的 `development_winner` 和 `direct`。所选策略必须每轮通过数均高于原答，且没有单题累计通过次数下降。否则最终 `winner` 回退为 `direct`，不再补选。查看 `holdout.status` 可区分确认通过（`confirmed`）、未通过（`rejected`）和开发集没有合格候选（`no_candidate`），原因见 `holdout.blocked_by`。`policies` 与 `holdout.policies` 均列出每轮通过数、额外调用总数和每轮都通过的题数（`passed_all_rounds`）。
+
+两种 `compete` 命令都可加上 `--max-extra-calls-per-round N`。上限为非负整数，例如 `0` 表示只允许无需额外模型调用的核验策略。上限逐轮计算。设为 `1` 时，`[1, 1]` 符合要求，`[2, 0]` 则超限。报告用 `extra_calls_per_round` 列出各策略每轮的额外调用次数，超限时在 `blocked_by` 中标记 `extra_call_budget_exceeded`。
+
+开发集超限的策略不能胜出。锁定策略在保留集超限时，最终结果回退到 `direct`，不再补选。这个参数只用于离线回放时筛选策略，不限制实时 `eval` 请求，也不衡量词元消耗或费用。省略时沿用原有排序和报告格式。
+
+#### 对照独立直答与核验结果
+
+使用支持 `--baseline-for` 的评测器，独立生成至少两轮直答和相同轮数的核验结果。固定数据集、Agent、模型、超时和策略（`operations` 或 `all`），看分数前先确定轮次顺序。例如，A1、A2 使用 `eval --baseline-for operations`，B1、B2 使用 `eval --verified operations`。保留每张评分卡旁的原始答题记录，按轮次传入路径。
+
+```bash
+icode rsi compare --dataset ./dev.json --baseline-runs A1/scorecard.json A2/scorecard.json \
+  --verified-runs B1/scorecard.json B2/scorecard.json --json
+```
+
+`independent` 比较 B 与独立直答 A，`paired` 比较 B 与核验前的同份原答。纠正原答错误时，独立对照仍可能持平。报告列出通过数、满分轮次 `perfect_rounds`（从 1 开始）、每轮核验额外调用数，以及通过次数净增或净减的题号。只有每轮都多通过至少一题，且没有任何题的通过次数净减时，`strict_gain` 才为真。满分持平也不满足此条件。
+
+任一轮有会话用量时，`compare` 会按轮次列出 `session_usage.baseline` 和 `session_usage.verified`。原答与核验结果共用一次会话。比较令牌小计前，先核对观测次数 `observed_attempts` 和缺失次数 `missing_attempts`。整轮缺失时，令牌数为 `null`（文本显示 `unknown`）。服务商可能只报告 `total_tokens`，因此总量可与 `input_tokens`、`output_tokens` 之和不同。缓存小计仅覆盖 `cache_reported_attempts` 次有记录的尝试，已报告的零与未知值分开列示。无法据此计算完整费用。
+
+`session_usage.input_pairs_per_round` 按同轮同题号配对。`comparable` 统计两侧输入计数均为正数的题数，`different` 统计其中计数不同的题数，即使整轮总量相同也能看出差异。其余记入 `unknown`，包括输入为零但可能缺少分项的情况。仅凭计数无法判断模型收到的内容是否相同。
+
+任一轮记录了模型 HTTP 活动时，`model_http.baseline` 和 `model_http.verified` 会逐轮列出观测次数 `observed_attempts` 和缺失次数 `missing_attempts`。小计包括客户端准备请求的次数 `prepared` 和收到响应头的次数 `headers_received`，后者包含 HTTP 错误响应。整轮没有观测时，两项均为 `null`（文本显示 `unknown`）。已观测到请求准备但未收到响应头时，后者为零。
+
+`model_http.pairs_per_round` 按同轮同题号配对。两侧都有观测的题数记入 `comparable`，其余记入 `unknown`。在可比题中，`different_prepared` 和 `different_headers_received` 分别统计两项计数不一致的题数，整轮合计相同也能看出差异。一次作答可能涉及多次模型调用、重定向或重试。无法据此判定重试次数、响应是否完整或实际费用。
+
+`compare` 和 `compete` 会用已绑定摘要的单次作答记录核对用量，保留集也要核对。证据不一致时拒绝比较。用量不影响判分或排名。默认情况下，所有轮次均无用量时保留原报告格式。
+
+`--baseline-runs`、`--verified-runs`、`--runs` 和 `--holdout-runs` 均可重复指定。每个参数按输入顺序合并其全部路径。例如，`--runs A --runs B C` 等同于 `--runs A B C`。所有轮次都参与核对，重复的运行记录会被拒绝。
+
+需要完整的 HTTP 记录时，可给 `compare` 或 `compete` 加上 `--max-model-http-per-case N`，其中 N 为正整数。例如，`--max-model-http-per-case 3` 要求每轮每题准备请求的次数最多为三次，未收到响应头的请求也计入。该检查覆盖 `compare` 的独立直答与核验记录，以及 `compete` 的开发集与所提供的保留集。任一题缺少观测或超限都会拒绝整份报告，不剔除题目，也不改选其他策略。
+
+通过检查后，报告会列出上限 `max_model_http_per_case` 与所有轮次中单题的最高观测值 `peak_model_http_per_case`。该检查仅复核已有记录，无法拦截实时请求或阻止扣费。
+
+`pairing_sensitivity` 检查独立轮次的配对顺序是否影响结论。每种一一配对方式都有一个最小轮次分差。`worst_gain_lower_bound` 和 `worst_gain_upper_bound` 分别表示这些分差的最小值和最大值。例如，A 两轮通过 2、3 题，B 两轮通过 3、4 题，原顺序下两轮均多通过 1 题。下界为 0，上界为 1，说明换个顺序可能有一轮打平。
+
+仅部分配对能让每轮分差都为正时，`round_gain_depends_on_order` 为真。若任一题的累计通过次数减少，所有配对都无法满足严格提升条件。`strict_gain_for_all_pairings` 和 `strict_gain_depends_on_order` 分别表示全部配对或仅部分配对满足完整判据。报告保留输入顺序和原始 `independent.strict_gain`，每份草稿始终与自身的核验结果配对。
+
+用 `independent.reliability` 检查分数提高后哪些题能稳定答对。每道题只归入一组。`always`、`sometimes` 和 `never` 分别表示在本次提供的轮次中全部通过、部分通过和从未通过。例如，`always_to_never` 列出独立基线每轮通过、验证后每轮都失败的题。若要对照同一份草稿和它的验证结果，查看 `paired.reliability`。普通输出显示出现过的各组题数，加 `--json` 可查看排好序的题目 ID。这些分组仅供复查，原有增益判定和选择规则保持不变。
+
+`leave_one_out` 每次从所有轮次中去掉同一题，保留原有配对顺序和完整报告的判定。题面文本完全相同的多个 ID 一起去掉。大小写和空白不同的题面分开统计。剩下的每个 ID 仍独立判定是否退步。对 `independent` 和 `paired` 分别统计去掉一题后仍满足条件的方案数。`all_rounds_positive_count` 表示每轮分差都为正的方案数，`no_regression_count` 表示剩余各题累计通过次数均未减少的方案数，`strict_gain_count` 表示同时满足两项的方案数。
+
+`leave_one_out.independent.strict_gain_for_all_pairings_count` 统计去掉一题后，在独立轮次的所有一一配对下都严格领先的方案数。每次删除后，核验端最低单轮通过数须高于直答端最高单轮通过数，且剩余各题均无累计退步。例如，删题后直答两轮通过 1、2 题，核验通过 2、3 题。原顺序下每轮都多通过一题，交换轮次会打平一次，因此这次删题不计入新指标。该诊断不改变原始判定。
+
+`strict_gain_for_all_omissions` 为真表示去掉任意一题仍严格领先。`strict_gain_lost` 为真表示原本严格领先，但去掉某题会使结论失效。例如，四题中有三种去除方案仍然通过，说明有一道题对这次胜出不可或缺，无论它被重复评测了多少轮。不同题面少于两个时，`omissions` 为 0，两组诊断均为 `null`。
+
+多个不同题面表示同一张通过校验的表格时，`protocol_leave_one_out` 会把同一表格的所有版本作为一组，一次去掉整组后复算。`exact_prompts` 是不同题面原文数，`groups` 是合并后的组数。例如，同一排班的两种行序加一道无关题，共三个题面、两个组。若仅排班题受益，单独去掉任一版本仍可能领先，同时去掉两个版本就会失去优势。
+
+这项补充诊断覆盖中文资源组合选择题，并沿用上文中 `stock_v1`、`queue_v1`、`parallel_v1`、`ledger_v1` 和 `selection_v1` 的表格规则。自由文本、未知协议和无效表格仍按原文精确匹配。保留的每个题号仍单独检查退步。若合并后仅有一组，证据不足，`omissions` 为 0，两组结果均为 `null`。只有合并使题面数减少时才会出现这项诊断。原始分数和 `leave_one_out` 保持不变。
+
+对照要求执行配置和数据集摘要一致，运行及会话 ID 无重复，所有记录均完整、未经重试且只使用声明式文本检查。普通评测缺少所需元数据。摘要可以检查一致性，无法证明采样独立。离线报告不选择策略，不能据此断言统计显著性。只要比较有效，即使成绩下降也返回成功。注意保护可能敏感的题号与报告。
+
+分析得分时同时查看 `verification.checked_per_round` 和 `changed_per_round`。核验器可能确认答案正确并原样保留。未识别的题目和未能完成路线提取的原因列在 `unchecked_by_reason` 中。`corrected` 统计同一份原答从失败变为通过的次数，`introduced` 统计反向变化。若没有改动任何答案，独立对照分数更高也不能归功于核验。
+
+查看 `attribution` 可以判断每轮独立对照的分差来自哪些题。以下两种算法应得到相同的分差。
+
+- 将 `draft_gain_per_round`（原答通过数减去独立基线通过数）加上 `corrected_per_round`，再减去 `introduced_per_round`。后两项之差就是同一份原答上的净收益。
+- 将 `checked_gain_per_round` 与 `unchecked_gain_per_round` 相加。按**当轮**是否完成核验分组，每组都在同一批题上用最终通过数减去独立基线通过数。
+
+`unchecked_decisive_rounds` 列出独立对照总分领先、已核验题目却仅打平或落后的轮次。例如，修正两题后已核验组刚好追平，全部领先分数来自未核验组多答对的一题。`gain_without_net_correction_rounds` 列出独立对照领先、纠错次数却不多于引入错误次数的轮次。两份列表均从第 1 轮开始编号。这些诊断不会改变 `strict_gain`，也不能证明因果关系或泛化能力。
 
 ### 5. 运行门控优化
 

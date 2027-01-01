@@ -10,6 +10,7 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from chrys.app.cli import headless
 from chrys.app.cli.rsi_headless import build_candidate_runner_factory, build_case_runner
@@ -47,6 +48,29 @@ def _write_stdout(message: str) -> None:
 def _add_help(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "-h", "--help", action="help", default=argparse.SUPPRESS, help="Show this help message and exit"
+    )
+
+
+def _extra_call_budget(value: str) -> int:
+    if not value.isdecimal():
+        raise argparse.ArgumentTypeError("expected a non-negative integer")
+    return int(value)
+
+
+def _model_http_budget(value: str) -> int:
+    number = int(value) if value.isdecimal() else 0
+    if not number:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def _add_http_budget(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--max-model-http-per-case",
+        type=_model_http_budget,
+        metavar="N",
+        help="Reject the offline report if any case lacks model HTTP evidence or prepared more than N requests. "
+        "N must be positive. Live requests are unaffected.",
     )
 
 
@@ -207,12 +231,55 @@ def build_parser() -> argparse.ArgumentParser:
             help="Check supported live answers before grading (may make one extra model call per route)",
         )
 
+    compare = commands.add_parser(
+        "compare", help="Compare verified answers with independent direct runs and their own drafts", add_help=False
+    )
+    _add_help(compare)
+    _add_http_budget(compare)
+    compare.add_argument("--dataset", required=True, type=Path)
+    compare.add_argument(
+        "--baseline-runs",
+        required=True,
+        type=Path,
+        nargs="+",
+        action="extend",
+        help="Ordered direct reference scorecards",
+    )
+    compare.add_argument(
+        "--verified-runs", required=True, type=Path, nargs="+", action="extend", help="Ordered verified scorecards"
+    )
+    compare.add_argument("--json", action="store_true", help="Emit JSON")
+
     race = commands.add_parser(
         "compete", help="Rank verification policies on repeated verified evaluations", add_help=False
     )
     _add_help(race)
+    _add_http_budget(race)
     race.add_argument("--dataset", required=True, type=Path)
-    race.add_argument("--runs", required=True, type=Path, nargs="+", help="Full scorecards from --verified all")
+    race.add_argument(
+        "--runs", required=True, type=Path, nargs="+", action="extend", help="Full scorecards from verified evaluations"
+    )
+    race.add_argument(
+        "--verified",
+        choices=("all", "operations"),
+        default="all",
+        help="Policy used to collect every run. Operations evidence compares only direct and operations.",
+    )
+    race.add_argument("--holdout-dataset", type=Path, help="Independent dataset for confirming the selected policy")
+    race.add_argument(
+        "--holdout-runs",
+        type=Path,
+        nargs="+",
+        action="extend",
+        help="At least two complete holdout scorecards with the same policy",
+    )
+    race.add_argument(
+        "--max-extra-calls-per-round",
+        type=_extra_call_budget,
+        metavar="N",
+        help="Exclude policies exceeding N extra verification calls in any round of offline replay. "
+        "Live evaluation requests are unaffected.",
+    )
     race.add_argument("--json", action="store_true", help="Emit JSON")
 
     install = commands.add_parser(
@@ -285,6 +352,30 @@ def _expanded_path(value: str | None) -> Path | None:
     return Path(value).expanduser()
 
 
+def _omission_lines(name: str, stats: dict[str, Any]) -> list[str]:
+    lines = [f"{name}.{key}={stats[key]}" for key in ("exact_prompts", "groups") if key in stats]
+    if not stats["omissions"]:
+        return [*lines, f"{name}=insufficient_cases"]
+    lines.append(f"{name}.omissions={stats['omissions']}")
+    for mode in ("independent", "paired"):
+        for key, value in stats[mode].items():
+            lines.append(f"{name}.{mode}.{key}={str(value).lower()}")
+    return lines
+
+
+def _usage_lines(name: str, usage: dict[str, list[dict[str, int | None]]]) -> list[str]:
+    lines = []
+    for group, rounds in usage.items():
+        for key in rounds[0]:
+            values = ("unknown" if item[key] is None else str(item[key]) for item in rounds)
+            lines.append(f"{name}.{group}.{key}={','.join(values)}")
+    return lines
+
+
+def _http_budget_lines(report: dict[str, Any]) -> list[str]:
+    return [f"{key}={report[key]}" for key in ("max_model_http_per_case", "peak_model_http_per_case") if key in report]
+
+
 def _get_detail_lines(detail: dict[str, object]) -> list[str]:
     config = detail.get("config")
     config_dict = config if isinstance(config, dict) else {}
@@ -301,6 +392,17 @@ def _get_detail_lines(detail: dict[str, object]) -> list[str]:
         for key in sorted(config_dict)
         if str(key).startswith(("last_eval_", "last_optimize_"))
     )
+    return lines
+
+
+def _gain_lines(report: dict[str, Any]) -> list[str]:
+    lines = []
+    for name in ("independent", "paired"):
+        stats = report[name]
+        lines.append(f"{name}.gain_per_round={','.join(map(str, stats['gain_per_round']))}")
+        lines.append(f"{name}.regressed={len(stats['regressed'])}")
+        lines.append(f"{name}.strict_gain={str(stats['strict_gain']).lower()}")
+        lines.extend(f"{name}.reliability.{move}={len(ids)}" for move, ids in stats["reliability"].items())
     return lines
 
 
@@ -392,11 +494,67 @@ def _dispatch(args: argparse.Namespace, ctx: RsiServiceContext, prepared: headle
             ),
         )
         return 0 if result["valid"] else 1
+    if args.command == "compare":
+        from chrys.service.rsi.competition import compare_runs
+
+        report = compare_runs(
+            args.dataset, args.baseline_runs, args.verified_runs, max_model_http_per_case=args.max_model_http_per_case
+        )
+        lines = [f"policy={report['policy']}", f"rounds={report['rounds']}"]
+        lines.extend(
+            f"{name}={report[name]['passed']}/{report[name]['total']}" for name in ("baseline", "draft", "verified")
+        )
+        lines.extend(_gain_lines(report))
+        coverage = report["verification"]
+        checked = sum(coverage["checked_per_round"])
+        lines.append(f"verification.checked={checked}/{report['verified']['total']}")
+        lines.append(f"verification.changed={sum(coverage['changed_per_round'])}")
+        lines.append(f"verification.corrected={coverage['corrected']}")
+        lines.append(f"verification.introduced={coverage['introduced']}")
+        for key, value in report["pairing_sensitivity"].items():
+            lines.append(f"pairing_sensitivity.{key}={str(value).lower()}")
+        for name in ("leave_one_out", "protocol_leave_one_out"):
+            if name in report:
+                lines.extend(_omission_lines(name, report[name]))
+        for key, values in report["attribution"].items():
+            lines.append(f"attribution.{key}={','.join(map(str, values)) or 'none'}")
+        lines.append(f"extra_calls_per_round={','.join(map(str, report['extra_calls_per_round']))}")
+        lines.extend(_usage_lines("session_usage", report.get("session_usage", {})))
+        lines.extend(_usage_lines("model_http", report.get("model_http", {})))
+        lines.extend(_http_budget_lines(report))
+        _emit(report, as_json=args.json, lines=lines)
+        return 0
     if args.command == "compete":
         from chrys.service.rsi.competition import compete
 
-        decision = compete(args.dataset, args.runs)
-        _emit(decision, as_json=args.json, lines=[f"winner={decision['winner']}"])
+        if (args.holdout_dataset is None) != (args.holdout_runs is None):
+            _write_stderr("Error: pass --holdout-dataset and --holdout-runs together")
+            return 2
+        decision = compete(
+            args.dataset,
+            args.runs,
+            holdout_dataset=args.holdout_dataset,
+            holdout_runs=args.holdout_runs,
+            max_extra_calls_per_round=args.max_extra_calls_per_round,
+            max_model_http_per_case=args.max_model_http_per_case,
+            verified=args.verified,
+        )
+        lines = [f"winner={decision['winner']}"]
+        if "holdout" in decision:
+            held = decision["holdout"]
+            lines.extend([f"development_winner={decision['development_winner']}", f"holdout={held['status']}"])
+            if held["blocked_by"]:
+                lines.append(f"blocked_by={','.join(held['blocked_by'])}")
+        if args.max_extra_calls_per_round is not None:
+            lines.append(f"max_extra_calls_per_round={args.max_extra_calls_per_round}")
+            for group, report in (("development", decision), ("holdout", decision.get("holdout", {}))):
+                for name, stats in report.get("policies", {}).items():
+                    calls = ",".join(map(str, stats["extra_calls_per_round"]))
+                    lines.append(f"{group}.{name}.extra_calls_per_round={calls}")
+                    if stats["blocked_by"]:
+                        lines.append(f"{group}.{name}.blocked_by={','.join(stats['blocked_by'])}")
+        lines.extend(_http_budget_lines(decision))
+        _emit(decision, as_json=args.json, lines=lines)
         return 0
     if args.command == "eval":
         return asyncio.run(_eval(ctx, args, prepared))
