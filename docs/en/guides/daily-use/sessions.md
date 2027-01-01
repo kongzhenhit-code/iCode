@@ -86,6 +86,7 @@ In the **Chat Sessions** window:
 - **Filter by source**: Use the **TUI**, **CLI**, and **ACP** checkboxes to filter by where a session was last used (**TUI** is checked by default).
 - **Sort and browse**: Sessions are ordered by last active time (100 per page). Click column headers to sort; forked sessions appear indented under their parent when both are on the same page.
 - **Search**: Matches workspace names, 12-character short IDs, titles, folder names, and past prompts across all sessions matching the active filters. In chat and workflow search, fullwidth letters, digits, punctuation and spaces match their ASCII equivalents. Searching for `Q4-2026` also finds `Ｑ４－２０２６` and highlights the original text. Workflow match previews keep repeated spaces within each line, so a search for `build  42` highlights the entire phrase.
+  A search includes the entire folder name, even the middle hidden by an ellipsis. Hover over a result to see the match. Parent folder names are excluded.
   Try a short keyword such as `交接` or look for a path fragment such as `src/` in a past prompt. Sessions matching a column appear before those matching only a past prompt or workflow input.
   Paste a filename such as `report-2026.12.28.csv` to find mentions in past prompts. The periods match literally.
   When searching chat history for a long log or error, paste a distinctive line near the beginning or end of the prompt. The saved excerpt can omit the middle. For workflow inputs, try a line near the beginning.

@@ -438,6 +438,26 @@ async def test_a_resize_behind_the_delete_confirmation_refits_on_return(registry
         assert store.sessions and len(screen._session_ids) == 3
 
 
+async def test_search_finds_the_hidden_middle_of_the_workspace_folder(registry, tmp_path):
+    primary = tmp_path / "client-reports-季度汇总-staging-bundle"
+    primary.mkdir()
+    workspace = registry.create("Reporting", str(primary))
+    store = FakeSessionStore(1)
+    _assigned(registry, store, 0, workspace.id)
+    screen = SessionsScreen(store, workspaces=registry)
+    async with SessionsHostApp().run_test(size=_WIDE) as pilot:
+        await pilot.app.push_screen(screen)
+        await wait_for_load_idle(screen, pilot)
+        screen.query_one("#search", Input).value = "季度汇总"
+        await wait_for(lambda: screen._shown_query == "季度汇总" and not screen._loading, pilot=pilot)
+        (row,) = screen._rows
+        assert "季度汇总" not in row.cells["directory"]
+        assert row.matched and not row.prompt_only
+        tooltip = screen._row_tooltip(row)
+        spans = [span for span in tooltip.spans if span.style == screen._match_style()]
+        assert [tooltip.plain[span.start : span.end] for span in spans] == ["季度汇总"]
+
+
 async def test_truncated_directory_and_workspace_matches_remain_in_tooltip(registry, tmp_path):
     primary = tmp_path / "prefix-needle-long-tail"
     primary.mkdir()

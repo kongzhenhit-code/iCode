@@ -220,19 +220,23 @@ def column_by_key(key: str, *, workflow: bool = False) -> SessionColumn:
 
 
 def _identity_cells(meta: SessionMeta, cwd: str, *, directory_cache: dict[str, str] | None = None) -> dict[str, str]:
-    name = directory_display(cwd)
+    # Match the original leaf only. The parent path and a display ellipsis
+    # are not part of the searchable name.
     if directory_cache is None:
-        directory = elide_middle(name, _DIRECTORY_MAX_WIDTH)
+        name = directory_display(cwd)
     else:
-        # The cut depends only on the name and the fixed width, so every session
-        # sharing a directory name can reuse one result.
-        directory = directory_cache.get(name)
-        if directory is None:
-            directory = directory_cache[name] = elide_middle(name, _DIRECTORY_MAX_WIDTH)
-    return {
-        "id": session_short_id(meta.session_id),
-        "directory": directory,
-    }
+        name = directory_cache.get(cwd)
+        if name is None:
+            name = directory_cache[cwd] = directory_display(cwd)
+    return {"id": session_short_id(meta.session_id), "directory": name}
+
+
+def _fit_directory(cells: dict[str, str], cache: dict[str, str]) -> None:
+    """Clip only rows retained for display, reusing each distinct cut."""
+    name = cells["directory"]
+    if name not in cache:
+        cache[name] = elide_middle(name, _DIRECTORY_MAX_WIDTH)
+    cells["directory"] = cache[name]
 
 
 def _chat_search_cells(
@@ -277,7 +281,9 @@ def row_cells(
     workspace_names: WorkspaceNames = _NO_WORKSPACE_NAMES,
 ) -> dict[str, str]:
     """Plain display strings for a Chat row, keyed by column key."""
-    return _complete_chat_cells(_chat_search_cells(meta, workspace_names), meta, now, render_message)
+    cells = _chat_search_cells(meta, workspace_names)
+    _fit_directory(cells, {})
+    return _complete_chat_cells(cells, meta, now, render_message)
 
 
 def _complete_chat_cells(
@@ -397,14 +403,9 @@ def search_spans(text: str, query: str) -> Iterator[tuple[int, int]]:
 def _cell_text(cells: dict[str, str]) -> str:
     """Join the strings of the visible columns selected for matching.
 
-    These are the cells before the table fits them to the window: the full
-    title and workspace name, and the directory name already capped at
-    ``_DIRECTORY_MAX_WIDTH`` cells. Text the window then hides is still found;
-    the row tooltip shows it whole, with the match highlighted.
-
-    The directory cap is a budget, not a guarantee: it is cut at grapheme
-    clusters, so a two-cell flag is kept whole or dropped whole and the result
-    can come out one cell short of 24 rather than split a cluster on the cut.
+    Title, workspace and folder names are searched before width limits
+    are applied. The row tooltip shows the complete name and highlights
+    the match even when it falls inside the clipped part.
 
     Deliberately NOT the full session UUID or full cwd path — matching text
     the table doesn't display reads as a false positive (a row appears with
@@ -687,15 +688,16 @@ def build_workflow_rows(
     query_norm = normalize_query(query)
     column = column_by_key(sort_column, workflow=True)
     status_labels = workflow_status_labels(render_message)
-    directory_cache: dict[str, str] = {}
+    cuts: dict[str, str] = {}
     rows = []
     for meta in sessions:
         if meta.kind != "workflow" or meta.latest_run is None:
             continue
         run = meta.latest_run
-        cells = _workflow_search_cells(meta, run, status_labels, directory_cache=directory_cache)
+        cells = _workflow_search_cells(meta, run, status_labels)
         matched, snippet = _row_match(cells, query_norm, run.input_text)
         if matched:
+            _fit_directory(cells, cuts)
             cells["last_active"] = time_ago(run.updated_at, now=now, render_message=render_message)
             cells["size"] = format_size(meta.size_bytes)
             rows.append(
@@ -772,12 +774,13 @@ def build_session_rows(
             roots.append(short)
 
     rows_by_short: dict[str, SessionRow] = {}
-    directory_cache: dict[str, str] = {}
+    cuts: dict[str, str] = {}
     for short, meta in by_short.items():
-        cells = _chat_search_cells(meta, workspace_names, directory_cache=directory_cache)
+        cells = _chat_search_cells(meta, workspace_names)
         matched, snippet = _row_match(cells, query_norm, _prompt_haystack(meta))
         if not matched and short not in children:
             continue  # Only a parent can anchor a matching fork.
+        _fit_directory(cells, cuts)
         rows_by_short[short] = SessionRow(
             meta,
             0,
