@@ -88,6 +88,20 @@ X 5 18"""
             solve_selection(extra + prompt, "")
 
 
+def test_selection_heading_cannot_hide_a_limit() -> None:
+    rules = """容量为3工时。每项最多选一次。代号、工时、收益如下。
+最大化总收益, 同收益优先总工时最少者, 仍同则选升序拼接后字典序最小者。
+只输出“代号串|总工时|总收益”。按字母升序。
+A 1 1
+B 1 2
+C 1 3"""
+    assert solve_selection("选择一组项目。" + rules, "ABC|3|6")[1] == "verified"
+    assert solve_selection("选择一组展会展品。至多选二项。" + rules, "BC|2|5")[1] == "verified"
+    for heading in ("选择一组至多两项的项目。", "选择一组恰好二项的项目。", "选择一组彼此互斥的项目。"):
+        with pytest.raises(ValueError, match="unsupported selection clause"):
+            solve_selection(heading + rules, "BC|2|5")
+
+
 def test_multiple_dimensions_and_bonus_clauses() -> None:
     prompt = """每行依次为“代号 工时 面积 基础分”。每项最多选一次。恰好选二项。
 总工时不超过7, 总面积不超过5。P、Q中恰好选一个。P与S互斥。选Q须选T。
@@ -133,3 +147,51 @@ def test_invalid_infeasible_or_out_of_scope(changes: dict[str, object]) -> None:
 def test_duplicate_json_key_raises() -> None:
     with pytest.raises(ValueError, match="duplicate property"):
         solve_selection('{"schema":"selection_v1","schema":"selection_v1"}', "")
+
+
+def test_impossible_extensions_do_not_enumerate_the_full_power_set(monkeypatch):
+    from chrys.service.rsi import selection_check
+
+    calls = 0
+    evaluate = selection_check._evaluate
+
+    def counted(problem, selected):
+        nonlocal calls
+        calls += 1
+        assert calls < 500, "a capacity of one rules out every pair and larger set"
+        return evaluate(problem, selected)
+
+    monkeypatch.setattr(selection_check, "_evaluate", counted)
+    data = {"schema": "selection_v1", "capacity": [1], "items": [[c, 1, 1] for c in "ABCDEFGHIJKLMNOPQR"]}
+    assert solve_selection(json.dumps(data), "Q|1|1") == ("A|1|1", "suboptimal")
+
+
+@pytest.mark.parametrize(
+    ("changes", "best"),
+    [
+        ({"bonuses": [["AZ", 23]], "requires": [["A", "Z"]]}, "AZ|2|12"),
+        ({"bonuses": [["AZ", -23]], "count": [2, 2]}, "FZ|2|5"),
+        ({"groups": [["AZ", 2, 2]], "count": [2, 2]}, "AZ|2|-11"),
+        ({"excludes": [["F", "Z"]], "tie_break": []}, "F|1|5"),
+        ({"groups": [["AFZ", 0, 0]]}, "|0|0"),
+    ],
+)
+def test_selection_bounds_with_forced_costs(changes, best):
+    data = {
+        "schema": "selection_v1",
+        "capacity": [2],
+        "items": [["Z", 1, 0], ["F", 1, 5], ["A", 1, -11]],
+        **changes,
+    }
+    assert solve_selection(json.dumps(data), best) == (best, "verified")
+
+
+def test_equal_score_can_improve_secondary_resources_late_in_search():
+    data = {
+        "schema": "selection_v1",
+        "capacity": [10, 10],
+        "count": [1, 1],
+        "tie_break": [1],
+        "items": [["A", 0, 3, 5], ["B", 0, 2, 5], ["Y", 9, 1, 5], ["Z", 0, 1, 5]],
+    }
+    assert solve_selection(json.dumps(data), "A|0|3|5") == ("Y|9|1|5", "suboptimal")

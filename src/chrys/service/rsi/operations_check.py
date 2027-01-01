@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Replay bounded inventory and queue tables from JSON records or Chinese rule clauses.
+"""Replay bounded inventory and scheduling tables from JSON records or Chinese rule clauses.
 
 Each grammar consumes the complete instruction block. Unknown clauses must not
 silently become defaults. A draft affects the diagnosis only, never the replay.
@@ -8,11 +8,15 @@ silently become defaults. A draft affects the diagnosis only, never the replay.
 
 from __future__ import annotations
 
+import csv
 import json
 import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import date
+
+from chrys.service.rsi.case_runner import VERIFIER_REVISION
+from chrys.service.rsi.parallel_schedule import Job, Result, schedule
 
 _NUMBER = r"[0-9]{1,9}"
 _CLOCK = r"[0-9]{2}:[0-9]{2}"
@@ -130,8 +134,34 @@ def _table(
     raise ValueError("Missing or oversized instruction block or table")
 
 
+# Recognize whole noun phrases. An arbitrary prefix could contain an extra
+# dispatch rule, a second worker or a restriction on which goods can ship.
+_SECTOR = r"(?:零售|电商|生鲜|食品|餐饮|团餐|医药|物流|物业|市政|设备|网络|技术|售后|维修|客服)"
+_SUPPLY = (
+    rf"(?:{_SECTOR}(?:中心|公司|集团)?)?(?:仓库|冷库|冷藏库|冷冻库|配送仓|周转仓|分拨仓|配送中心)"
+    r"连续(?P<duration>[1-9][0-9]{0,2}|两|[一二三四五六七八九]|[二三四五六七八九]?十[一二三四五六七八九]?)天"
+    r"(?:为|给)(?P<buyer_a>[甲乙丙丁A-Z])[、和与](?P<buyer_b>[甲乙丙丁A-Z])"
+    r"(?:两(?:家|位|个)(?:客户|门店|分店|食堂|餐厅|超市|商户))?(?:供货|备货|发货)"
+)
+_SINGLE_WORKER = (
+    rf"(?P<worker>{_SECTOR}(?:服务|支持|维修|报修|运维|调度|受理)?(?:中心|部门|站|部|服务台)"
+    r"(?:只有|仅有)[一1][名位](?:客服|客服专员|客服人员|接线员|调度员|坐席|工程师|技术员|值班员)),?"
+)
+
+
+def _duration(text: str) -> int:
+    """Read a positive Arabic or Chinese day count matched by the supply grammar."""
+    if text.isascii():
+        return int(text)
+    digits = "零一二三四五六七八九"
+    if "十" not in text:
+        return 2 if text == "两" else digits.index(text)
+    tens, _, units = text.partition("十")
+    return 10 * digits.index(tens or "一") + digits.index(units or "零")
+
+
 _STOCK = (
-    r"(?:仓库|库存)日结|批次库存",
+    rf"(?:仓库|库存)日结|批次库存|{_SUPPLY}",
     r"开仓库存为0|期初为空",
     (
         r"(?:每天(?:严格)?按以下顺序处理:先报废所有到期日早于当天的剩余批次\(到期日当天可用\),再收货,再处理|"
@@ -150,7 +180,7 @@ _STOCK = (
         r"(?:(?:表中)?每行是“|列:)日号收货批次(?P<left>.)需求(?P<right>.)需求"
         r"(?:”,收货按“批号:到期日号:件数”记录,多个批次以空格隔开,-表示无收货|,空格分批号:到期日号:件数,-无收货)"
     ),
-    r"(?:只输出“|输出:)累计报废件数\|(?P<one>.)累计实发件数\|(?P<two>.)累计实发件数\|正库存批次清单”?",
+    r"(?:只输出(?P<single_line>一行)?“|输出:)累计报废件数\|(?P<one>.)累计实发件数\|(?P<two>.)累计实发件数\|正库存批次清单”?",
     r"(?:清单按批号字母|批号)(?P<sort>升|降)序(?:写成批号:件数并用逗号连接|,逗号分隔批号:件数)",
     r"所有数字用十进制整数,不补零,所有分隔符用半角,无空格或解释|半角整数,不补零,无空格或解释",
 )
@@ -178,8 +208,20 @@ def _stock_rows(rows: list[str], days: int) -> dict[int, tuple[list[str], int, i
 
 def solve_stock(prompt: str, draft: str) -> tuple[str, str]:
     """Replay daily receipts, expiration and ordered, all-or-nothing shipments."""
+    return _solve_stock(prompt, draft, legacy=False)
+
+
+def _solve_stock(prompt: str, draft: str, *, legacy: bool) -> tuple[str, str]:
     spec, rows = _table(prompt, draft, "stock_v1", r"[0-9]+\s", _STOCK)
+    if legacy and (spec.get("duration") or spec.get("single_line")):
+        raise ValueError("Unsupported legacy inventory instructions")
     priority = (spec["first"], spec["second"])
+    if spec.get("duration"):
+        if _duration(spec["duration"]) != int(spec["day"]):
+            raise ValueError("Conflicting inventory duration")
+        # Listing the buyers does not set the dispatch, input or report order.
+        if {spec["buyer_a"], spec["buyer_b"]} != set(priority):
+            raise ValueError("Conflicting inventory buyers")
     if spec.get("shared") and set(spec["shared"]) != set(priority):
         raise ValueError("Inconsistent shared customers")
     columns = (spec["left"], spec["right"])
@@ -231,7 +273,7 @@ def solve_stock(prompt: str, draft: str) -> tuple[str, str]:
 
 
 _QUEUE = (
-    r"单客服处理(?:下列|以下)工单(?:,行的顺序与到达顺序无关)?,每行是“代号到达日期到达时刻优先级所需工时分钟”|单客服:代号日期时间优先级分钟数",
+    rf"(?:单客服|{_SINGLE_WORKER})处理(?:下列|以下)工单(?:,行的顺序与到达顺序无关)?,每行是“代号到达日期到达时刻优先级所需工时分钟”|单客服:代号日期时间优先级分钟数",
     r"(?:均在)?(?P<year>[0-9]{4})年同一时区(?:,(?P<m>[0-9]{1,2})月(?P<d>[0-9]{1,2})日为周(?P<weekday>[一二三四五六日]))?",
     (
         r"(?:只在|工作日:)周(?P<first>[一二三四五六日])至周(?P<last>[一二三四五六日])"
@@ -335,7 +377,13 @@ def _schedule(spec: dict[str, str], rows: list[str]) -> dict[str, str]:
 
 def solve_queue(prompt: str, draft: str) -> tuple[str, str]:
     """Recompute a single-server preemptive schedule and diagnose the first mismatch."""
+    return _solve_queue(prompt, draft, legacy=False)
+
+
+def _solve_queue(prompt: str, draft: str, *, legacy: bool) -> tuple[str, str]:
     spec, rows = _table(prompt, draft, "queue_v1", r"[A-Z]\s", _QUEUE)
+    if legacy and spec.get("worker"):
+        raise ValueError("Unsupported legacy queue instructions")
     done = _schedule(spec, rows)
     sequence = "".join(done)
     answer = "|".join([sequence, done[spec["one"]], done[spec["two"]], done[sequence[-1]]])
@@ -345,3 +393,201 @@ def solve_queue(prompt: str, draft: str) -> tuple[str, str]:
     if not re.fullmatch(r"[A-Z]+(?:\|[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}){3}", text):
         return answer, "format"
     return answer, "completion_time" if text.partition("|")[0] == sequence else "dispatch_order"
+
+
+def legacy_operation(name: str, prompt: str, draft: str) -> tuple[str, str]:
+    """Replay an inventory or queue trace recorded before contextual headings."""
+    if name == "stock":
+        return _solve_stock(prompt, draft, legacy=True)
+    if name == "queue":
+        return _solve_queue(prompt, draft, legacy=True)
+    raise ValueError("No legacy operating grammar for this solver")
+
+
+# The table contract is intentionally separate from the preemptive queue.
+# All rule groups must be present exactly once. Never infer a missing tie-break.
+_PARALLEL = (
+    rf"(?:单日排班|当日调度),(?P<stations>[1-8])个同速工位,工作时段:(?P<windows>{_CLOCK}-{_CLOCK}(?:,{_CLOCK}-{_CLOCK}){{0,11}})",
+    r"(?:没有积压|期初无积压),每工位每分钟处理一分钟工作量,休息时暂停,复工原位继续",
+    r"工单不拆分、不抢占",
+    r"每分钟先登记完成,再接收新单",
+    r"只在工作时段立即派单,空闲工位按编号升序,等待工单按优先级、到达时间、编号依次升序",
+    r"时段左闭右开,结束时登记完成",
+    r"休息时也接单",
+    r"剩余工时按所有未完成工单剩余分钟求和",
+    r"只输出一行,按工位编号依次写各自完成数,再写逾期编号列表、未完成编号列表、剩余工时,用半角竖线分隔各项",
+    r"编号列表升序,半角逗号分隔,空列表写-",
+    r"不加空格",
+)
+_DUE_ONLY = "完成晚于期限才算逾期,收工仍未完成且已到期也算逾期"
+_CLOSING = r"完成晚于期限才算逾期,收工仍未完成(?:且已到期也|(?P<all_late>的一律))算逾期"
+_LEVELS = r"优先级从高到低为(?P<levels>[一-鿿]{1,4}(?:、[一-鿿]{1,4}){1,7})"
+# Short clauses in a list must not silently become new priority levels.
+_RULE_WORD = re.compile(
+    r"先|后|序|抢|占|拆|插队|加塞|加班|暂停|休息|并行|顺延|忽略|取消|覆盖|逆转|跳过|反向|截止|延迟|逾期|期限|工位|工单|"
+    r"编号|完成|派单|接单|分钟|工时|到达|到期|工作|收工|按|允许|必须|禁止|一律|不|可|无效|例外|规则|合并|中断|算作|为准|从|到|则|越|均|超过|优于"
+)
+_JOB_COLUMNS = ("编号", "到达时间", "优先级", "工时分钟", "期限")
+_UNSIGNED = r"(?:0|[1-9][0-9]{0,8})"
+
+
+def _job_cells(line: str, separator: str) -> list[str]:
+    if separator == ",":
+        try:
+            cells = next(csv.reader([line], skipinitialspace=True, strict=True))
+        except csv.Error as exc:
+            raise ValueError("Invalid schedule CSV") from exc
+    elif separator == "|":
+        cells = line.removeprefix("|").removesuffix("|").split("|")
+    elif separator == "\t":
+        cells = line.split("\t")
+    else:
+        cells = re.split(" +", line)
+    cells = [value.strip(" ") for value in cells]
+    if len(cells) != len(_JOB_COLUMNS) or any(not value or re.search(r"\s", value) for value in cells):
+        raise ValueError("Expected five nonempty schedule cells")
+    return cells
+
+
+def _table_body(lines: list[str], separator: str) -> list[str]:
+    if separator != "|":
+        return lines[1:]
+    if len(lines) < 2 or not all(re.fullmatch(":?-{3,}:?", v) for v in _job_cells(lines[1], separator)):
+        raise ValueError("Invalid Markdown alignment row")
+    return lines[2:]
+
+
+def _job_table(lines: list[str]) -> list[str]:
+    """Bind every row to the same declared columns before validating the individual jobs."""
+    separator = next((sep for sep in ("|", ",", "\t") if sep in lines[0]), " ")
+    header = _job_cells(lines[0], separator)
+    if set(header) != set(_JOB_COLUMNS):
+        raise ValueError("Expected each schedule column exactly once")
+    order = [header.index(name) for name in _JOB_COLUMNS]
+    body = _table_body(lines, separator)
+    if not body:
+        raise ValueError("Missing schedule rows")
+    rows = []
+    for line in body:
+        cells = _job_cells(line, separator)
+        rows.append(" ".join(cells[index] for index in order))
+    return rows
+
+
+@dataclass(frozen=True, slots=True)
+class _DispatchTable:
+    stations: int
+    windows: list[str]
+    rows: list[str]
+    levels: tuple[str, ...] = ()
+    unfinished_late: bool = False
+
+
+def _parallel_json(prompt: str) -> _DispatchTable:
+    data = json.loads(prompt, object_pairs_hook=_unique)
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != "parallel_v1"
+        or data.keys() != {"schema", "stations", "windows", "rows"}
+        or type(data["stations"]) is not int
+    ):
+        raise ValueError("Invalid parallel schedule specification")
+    return _DispatchTable(data["stations"], _strings(data["windows"], 12), _strings(data["rows"], 4096))
+
+
+def _dispatch_rules(raw: str, revision: int) -> dict[str, str]:
+    if len(raw) > 2048 or re.search(r"\d\s+\d", raw):
+        raise ValueError("Invalid schedule header")
+    header = "".join(raw.split())
+    # Never normalize the empty-list literal, schedule digits or priority labels.
+    if unicodedata.normalize("NFKC", header) != header.translate(str.maketrans("\uff0c\uff1a\uff1b", ",:;")):
+        raise ValueError("Unsupported schedule punctuation")
+    grammar: tuple[str, ...] = (*_PARALLEL, _CLOSING if revision >= 4 else _DUE_ONLY)
+    if revision == 2:
+        grammar += ("编号到达时间优先级工时分钟期限",)
+    if revision >= 4 and "优先级从高到低为" in header:
+        grammar += (_LEVELS,)
+    return _parse_clauses(header, grammar)
+
+
+def _priority_order(text: str, raw: str) -> tuple[str, ...]:
+    if not text:
+        return ()
+    levels = tuple(text.split("、"))
+    if len(set(levels)) != len(levels) or _RULE_WORD.search(text):
+        raise ValueError("Duplicate or ambiguous priority labels")
+    if text not in re.sub(r"\s*、\s*", "、", raw):
+        raise ValueError("Split priority label")
+    return levels
+
+
+def _parallel_input(prompt: str, revision: int) -> _DispatchTable:
+    if prompt.lstrip().startswith("{"):
+        return _parallel_json(prompt)
+    # Preserve empty TSV cells. Revision 2 stripped all whitespace and found the first numeric row.
+    legacy = revision == 2
+    trim = None if legacy else " "
+    lines = [line.strip(trim) for line in prompt.splitlines() if line.strip(trim)]
+    for i, line in enumerate(lines[:21]):
+        start = re.match(r"[0-9]+\s", line) if legacy else all(label in line for label in _JOB_COLUMNS)
+        if not start:
+            continue
+        raw = " ".join(lines[:i])
+        spec = _dispatch_rules(raw, revision)
+        rows = lines[i:] if legacy else _job_table(lines[i:])
+        levels = _priority_order(spec.get("levels", ""), raw)
+        return _DispatchTable(
+            int(spec["stations"]), spec["windows"].split(","), rows, levels, bool(spec.get("all_late"))
+        )
+    raise ValueError("Missing parallel schedule table")
+
+
+def _job(row: str, levels: tuple[str, ...]) -> Job:
+    number, arrival, priority, duration, due = row.split()
+    if levels:
+        # The first declared label has rank zero. tuple.index rejects every undeclared value.
+        priority = str(levels.index(priority))
+    if not all(re.fullmatch(_UNSIGNED, item) for item in (number, priority, duration)):
+        raise ValueError("Expected unsigned integers without padding")
+    return Job(int(number), _minute(arrival), int(priority), int(duration), _minute(due))
+
+
+def _job_numbers(numbers: tuple[int, ...]) -> str:
+    return ",".join(map(str, numbers)) or "-"
+
+
+def _dispatch_report(result: Result, draft: str) -> tuple[str, str]:
+    output = (
+        *map(str, result.completed),
+        _job_numbers(result.late),
+        _job_numbers(result.unfinished),
+        str(result.remaining),
+    )
+    answer = "|".join(output)
+    parts = draft.split("|")
+    if len(parts) != len(output) or any(char.isspace() for char in draft):
+        return answer, "format"
+    if parts[:-3] != list(output[:-3]):
+        return answer, "station_totals"
+    for index, reason in ((-3, "late_jobs"), (-2, "unfinished_jobs"), (-1, "remaining_work")):
+        if parts[index] != output[index]:
+            return answer, reason
+    return answer, "verified"
+
+
+def solve_parallel(
+    prompt: str, draft: str, *, legacy: bool = False, revision: int = VERIFIER_REVISION
+) -> tuple[str, str]:
+    """Report closed, overdue and unfinished work across a shared daily calendar."""
+    if len(prompt) > 32_768 or len(draft) > 16_384:
+        raise ValueError("Schedule input too large")
+    if type(revision) is not int or not 2 <= revision <= VERIFIER_REVISION:
+        raise ValueError("Unsupported schedule revision")
+    table = _parallel_input(prompt, 2 if legacy else revision)
+    shifts: list[tuple[int, int]] = []
+    for window in table.windows:
+        start, end = window.split("-")
+        shifts.append((_minute(start), _minute(end)))
+    jobs = tuple(_job(row, table.levels) for row in table.rows)
+    result = schedule(table.stations, tuple(shifts), jobs, unfinished_late=table.unfinished_late)
+    return _dispatch_report(result, draft)

@@ -12,11 +12,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from chrys.service.rsi import ledger_check, operations_check, selection_check
+from chrys.service.rsi.case_runner import VERIFIER_REVISION
 from chrys.service.rsi.dataset import RsiCase, RsiDataset, parse_dataset
 from chrys.service.rsi.errors import RsiBadRequest, RsiDatasetInvalid
 from chrys.service.rsi.route_check import solve_route, validate_route_source
 from chrys.service.rsi.script_judge import response_findings
-from chrys.service.rsi.verified import OPERATIONS, route_candidate
+from chrys.service.rsi.verified import BUSINESS_CONTEXT_VERSION, OPERATIONS, route_candidate
 
 # Stable tie order prefers one family over both, then local computation over extraction.
 _OPERATION_NAMES = tuple(name for name, _ in OPERATIONS)
@@ -48,6 +50,24 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return data
 
 
+def _replay_rules(trace: dict[str, Any]) -> tuple[bool, bool]:
+    """Validate revision markers before deciding which historical rules can apply."""
+    context = "business_context_version" in trace
+    if "verifier_revision" in trace:
+        revision = trace["verifier_revision"]
+        _require(type(revision) is int and 1 <= revision <= VERIFIER_REVISION, "Invalid verifier_revision")
+        if trace["solver"] in ("stock", "queue", "ledger"):
+            _require(context, "Missing business context for this verifier revision")
+    if context:
+        _require(trace["solver"] in ("stock", "queue", "ledger"), "Unexpected business context version")
+        _match(trace, business_context_version=BUSINESS_CONTEXT_VERSION)
+    legacy_ledger = "ledger_instruction_version" not in trace
+    _require(not (context and trace["solver"] == "ledger" and legacy_ledger), "Missing ledger instruction version")
+    if not legacy_ledger:
+        _match(trace, solver="ledger", ledger_instruction_version=ledger_check.LEDGER_INSTRUCTION_VERSION)
+    return context, legacy_ledger
+
+
 def _read(text: str) -> dict[str, Any]:
     data = json.loads(text, object_pairs_hook=_unique)
     _require(isinstance(data, dict), "Expected a JSON object")
@@ -73,13 +93,38 @@ def _match(data: dict[str, Any], **fields: Any) -> None:
         _require(typed and actual == value, f"Incorrect or inconsistent {key} in competition input")
 
 
+def _replay_versioned(name: str, prompt: str, draft: str, revision: int) -> tuple[str, str]:
+    """Use the input grammar that was available when the draft was recorded."""
+    if name == "parallel":
+        return operations_check.solve_parallel(prompt, draft, revision=revision)
+    if name == "selection":
+        return selection_check.solve_selection(prompt, draft, legacy=revision < 5)
+    raise ValueError("Unsupported versioned operation")
+
+
 def _recompute(prompt: str, draft: str, trace: dict[str, Any]) -> str:
     """Verify dispatch and the original decision without seeing the expected answer."""
     spec = trace.get("spec")
+    context, legacy_ledger = _replay_rules(trace)
     if len(prompt) <= 32_768 and len(draft) <= 16_384 and draft.strip():
         for name, solve in OPERATIONS:
+            if name == "parallel" and trace.get("verifier_revision", 0) < 2:
+                continue
             try:
-                answer, reason = solve(prompt, draft)
+                # Unmarked artifacts must not gain a correction from a more permissive grammar.
+                if name == "ledger":
+                    answer, reason = ledger_check.solve_ledger(
+                        prompt,
+                        draft,
+                        legacy=legacy_ledger and "verifier_revision" not in trace,
+                        context=context or "verifier_revision" in trace,
+                    )
+                elif name in ("parallel", "selection"):
+                    answer, reason = _replay_versioned(name, prompt, draft, trace.get("verifier_revision", 0))
+                elif not context and "verifier_revision" not in trace and name in ("stock", "queue"):
+                    answer, reason = operations_check.legacy_operation(name, prompt, draft)
+                else:
+                    answer, reason = solve(prompt, draft)
             except ValueError, OverflowError, RecursionError:
                 continue
             _match(trace, solver=name, reason=reason, extra_calls=0)

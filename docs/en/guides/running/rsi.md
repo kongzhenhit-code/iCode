@@ -98,11 +98,41 @@ Use `--verified` with live `eval` or `optimize --agent`. The agent drafts an ans
 | Option | Coverage |
 |---|---|
 | No option | Keep the live answer |
-| `--verified operations` | Expiring inventory, preemptive job queues, versioned ledgers and resource selection |
+| `--verified operations` | Expiring inventory, preemptive queues, parallel shifts, versioned ledgers and resource selection |
 | `--verified routes` | Single-day, single-vehicle routing with time windows and costs for up to eight stops |
 | `--verified all` or `--verified` | Both groups |
 
 Only recognized tables and rules are supported. A route can cost one more request to the subject model to extract structured inputs from the task. The verifier checks the stop table, matrix, timing, costs and formatting against the prompt before enumerating routes and ranking feasible options. Unsupported cases and failed extractions preserve the draft. An extraction outage cannot promote a candidate in verified optimization. The draft and checks share the attempt budget.
+
+For example, the Chinese rate `等待每分钟 2 元` must match a waiting charge of two yuan per minute. If extraction omits it, the original answer stands. An unrecognized selection limit in a heading or an unsupported literal ledger layout also keeps the draft.
+
+Verified scorecards and each decision record the same `verifier_revision`, even for unsupported requests. This identifies the declared verification rules independently of the answer or the model. A plain direct run has no such revision.
+
+For a single-day schedule, use the complete `parallel_v1` object as the prompt. This example returns `1|0|4|4|2`. Station 1 finishes job 7 exactly at its deadline. Job 4 still needs two minutes at closing.
+
+```json
+{"schema":"parallel_v1","stations":2,"windows":["09:00-09:05","09:30-09:32"],"rows":["7 09:00 0 5 09:05","4 09:01 2 8 09:32"]}
+```
+
+Each row gives numeric ID, arrival, numeric priority, minutes of work and deadline. Use 24-hour `HH:MM` times, distinct unpadded IDs, 1–8 identical stations and up to 12 ordered, non-overlapping work intervals. The input limit is 32,768 characters. At each working minute, idle stations take jobs in station order, choosing the smallest priority, arrival and ID in that order. Jobs pause in place during breaks. A completion at a window end still counts. Work in progress is never preempted.
+
+Read the pipe-separated fields as per-station counts, overdue IDs, unfinished IDs and total outstanding minutes. Both lists are numeric ascending, comma-separated, with `-` for empty. A finished job is late only after its deadline. An unfinished job is late if due by close. The verifier also recognizes the fixed [Chinese table contract](../../../zh-Hans/guides/running/rsi.md). Unknown instructions keep the draft.
+
+Revision 3 accepts the five Chinese table columns in any order. Put `编号`, `到达时间`, `优先级`, `工时分钟` and `期限` exactly once on a separate header line. Use one format throughout the table. Spaces, tabs, comma-separated values (CSV) and Markdown pipes are supported. Markdown requires an alignment row such as `---|:---|---:|:---:|---` below the header. Give five nonempty values per job in header order. Missing, repeated or extra columns and additional rules keep the draft unchanged. JSON rows keep their fixed order. Revision 2 records replay with the original table rules. Earlier records skip this check.
+
+Revision 4 adds two independent choices to the Chinese rules. To use names, add `优先级从高到低为特急、普通。` or list 2–8 distinct labels in that form, highest priority first. Each label must contain 1–4 Chinese characters. Avoid wording that could be an instruction. Every row must use a declared label. Without this clause, use numeric priorities.
+
+By default, unfinished jobs count as late only when due by close. To count every unfinished job as late, replace the entire deadline clause with `完成晚于期限才算逾期，收工仍未完成的一律算逾期。` A job completed at its deadline stays on time. Unknown labels and conflicting rules leave the draft unchanged. JSON keeps the numeric and due-by-close rules. Replaying revisions 1–3 retains their original behavior.
+
+The selection verifier still considers at most 18 items. It stops exploring a partial choice when the remaining rows cannot satisfy the requirements or improve the best result. Equal scores can still win on resource priorities and the sorted item codes. A bonus that depends on a later row counts toward the upper bound.
+
+Revision 5 also reads CSV and Markdown tables after complete Chinese resource selection rules. Keep the column declaration in the rules and repeat it as a header. For `代号、工时、收益如下。` use `代号,工时,收益` or `| 代号 | 工时 | 收益 |` followed by `| --- | ---: | ---: |`. Use consistent pipe borders. CSV allows quoted fields. Put each item on one line.
+
+The identifier, one to four resources in order and score label must match the declaration, including `基础` when present. Specify each capacity once and use the same score name in the objective, tie rules and output. Missing cells, mismatched labels and extra instructions leave the draft unchanged. Whitespace tables and JSON keep their existing rules. Earlier records replay without the new formats.
+
+Some Chinese business headings are accepted when the full operating rules and table still match. For example, a supply period must agree with the inventory days and both buyers. The customer list does not specify shipping priority. The preemptive queue requires one worker. A ledger heading can describe a closing occasion but cannot add a date filter or change the grouping. Unsupported descriptions keep the draft. Offline replay uses the grammar recorded at evaluation time, so an older unsupported case stays unsupported.
+
+For Chinese ledgers, specify the last segment separately if needed. Use `总净额只写数字` for a bare number or `总净额写成“合计:数值”` for a labelled total. Use half-width delimiters in the template. Repeated or ambiguous total formats leave the draft unchanged. The solver accepts both `不回退到旧版` and `不回退到旧版本` for rejecting a superseded record. New ledger decisions carry `ledger_instruction_version` so replay can use the earlier rules for older records.
 
 Local solvers also accept structured JSON. This example receives ten units and ships seven. The answer `0|5|2|K:3` gives the expired quantity, the two shipment totals and closing stock.
 

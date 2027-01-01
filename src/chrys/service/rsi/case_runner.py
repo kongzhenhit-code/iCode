@@ -11,7 +11,7 @@ from __future__ import annotations
 import itertools
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -31,6 +31,11 @@ its conversation outgrew the model's context window.
 """
 
 
+# Bump when a change in dispatch or solver semantics can change the selected reply.
+# Every decision carries the same revision, including unsupported and empty drafts.
+VERIFIER_REVISION = 5
+
+
 @dataclass(slots=True, frozen=True)
 class Verification:
     """A pre-judge decision. Includes the unmodified draft for paired comparisons."""
@@ -42,6 +47,7 @@ class Verification:
     winner: str
     extra_calls: int
     spec: dict[str, object] | None = None
+    verifier_revision: int = field(default=VERIFIER_REVISION, init=False)
 
 
 @dataclass(slots=True, frozen=True)

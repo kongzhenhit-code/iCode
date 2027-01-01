@@ -78,6 +78,17 @@ def test_all_negative_single_winner_and_changed_amount() -> None:
     assert solve_ledger(_SHORT.replace("冲减 1", "冲减 6"), "") == ("Y:A=-3|X:B=-6|-19", "format")
 
 
+def test_template_literals_are_not_silently_normalized() -> None:
+    fullwidth = _SHORT.replace("组:第一名会员=得分", "组\uff1a第一名会员\uff1d得分")
+    with pytest.raises(ValueError, match="template"):
+        solve_ledger(fullwidth, "X\uff1aB\uff1d-1|Y\uff1aA\uff1d-3|-14")
+    with pytest.raises(ValueError, match="template"):
+        solve_ledger(_SHORT.replace("组:第一名会员", "组: 第一名会员"), "X: B=-1|Y: A=-3|-14")
+    expected = "X:B=-1|Y:A=-3|-14"
+    assert solve_ledger("标点均为半角。" + fullwidth, expected) == (expected, "verified")
+    assert solve_ledger(_SHORT.replace("列:", "列\uff1a"), expected) == (expected, "verified")
+
+
 def test_protocol_reordered_rows_numeric_version_and_ties_at_cutoff() -> None:
     obj = _data()
     expected = "red:bob+amy=10|blue:bob+amy=10|16"

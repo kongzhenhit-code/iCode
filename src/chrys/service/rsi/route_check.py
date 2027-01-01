@@ -42,6 +42,18 @@ _KEYS = frozenset(
 )
 _FIELDS = frozenset(["route", "starts", "return", "wait", "toll", "cost", "drive"])
 _TIME = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
+_CHARGE = re.compile(
+    r"(?:(?:(?P<drive>行车|行驶|车程)|(?P<wait>等待|等候))(?:时间)?\s*每分钟|另加|另付|加收|附加费|收费)"
+    r"\s*(?P<amount>[0-9]{1,7})\s*元"
+)
+# The executable tariff only supports whole yuan. An unmatched currency or
+# unparsed rate must not be treated as evidence for a zero rate.
+_UNACCOUNTED_CHARGE = re.compile(
+    r"[$\u00a5\uffe5]|人民币|CNY|RMB|USD|HKD"
+    r"|[\d零\u3007一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]\s*(?:[元圆块角毛]|[美港澳欧加]元|分(?!钟))"
+    r"|(?:每分钟|另加|另付|加收|收费|费|费用)\s*(?:为|[:\uff1a])?\s*\d",
+    re.IGNORECASE,
+)
 
 
 def _word(value: object) -> str:
@@ -327,20 +339,25 @@ def _source_timing(text: str, p: _Problem) -> bool:
 
 
 def _source_charges(text: str, p: _Problem) -> bool:
-    accounted = []
-    for kind, rate in ((r"(?:行车|行驶|车程)", p.drive), (r"(?:等待|等候)", p.wait)):
-        matches = re.findall(kind + r"(?:时间)?每分钟\s*([0-9]+)元", text)
-        if (not matches and rate) or any(int(x) != rate for x in matches):
+    rates: dict[str, list[int]] = {"drive": [], "wait": [], "toll": []}
+
+    def capture(match: re.Match[str]) -> str:
+        kind = "drive" if match["drive"] else "wait" if match["wait"] else "toll"
+        rates[kind].append(int(match["amount"]))
+        return " "
+
+    remainder = _CHARGE.sub(capture, text)
+    if _UNACCOUNTED_CHARGE.search(remainder):
+        return False
+    for kind, rate in (("drive", p.drive), ("wait", p.wait)):
+        if (not rates[kind] and rate) or any(value != rate for value in rates[kind]):
             return False
-        accounted.extend(matches)
     # A single flat fee may cover multiple listed undirected edges. More
     # complicated tariffs need an independent verifier and are declined here.
-    fees = re.findall(r"(?:另加|另付|加收|附加费|收费)\s*([0-9]+)元", text)
-    if sorted(accounted + fees) != sorted(re.findall(r"([0-9]+)元", text)):
-        return False
+    fees = rates["toll"]
     if not p.tolls:
         return not fees
-    if len(fees) != 1 or set(p.tolls.values()) != {int(fees[0])}:
+    if len(fees) != 1 or set(p.tolls.values()) != {fees[0]}:
         return False
     if not re.search(r"双向|两个方向|任一方向|任意方向|往返均", text):
         return False
