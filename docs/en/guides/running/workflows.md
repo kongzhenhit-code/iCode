@@ -33,7 +33,7 @@ Agent nodes use the same tool approval flow as Chat mode. Adjust “APPROVAL MOD
 
 The example asks how deeply to read the project: choose `deep` for parallel analysis by multiple agents, or `quick` for a faster single-agent pass with fewer model calls.
 
-Watch the execution graph to follow running, completed, and skipped nodes. To stop a run, click “■ Cancel” and confirm.
+Watch the execution graph to follow running, completed, and skipped nodes. To stop a run, click “■ Cancel” and confirm. Once cancellation is accepted, queued Python nodes that have not yet been sent to the worker will not start. Stopping a run does not undo work already performed.
 
 If an error puts a node in the “awaiting retry” state, click the node to inspect the error, resolve the issue, and click “Retry”, or cancel the entire run. Note that retrying may repeat file writes or external requests; changes already made are not automatically undone.
 
