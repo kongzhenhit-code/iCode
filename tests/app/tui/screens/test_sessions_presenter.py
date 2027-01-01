@@ -823,7 +823,30 @@ class TestRankSearchMatches:
         assert [(row.meta.session_id, row.prompt_only) for row in rows] == [("wf-1", True)]
         assert set(rows[0].cells) == {column.key for column in WORKFLOW_COLUMNS}
 
-    def test_shared_directory_is_elided_once_per_ranking(self, monkeypatch) -> None:
+    def test_search_reads_the_complete_folder_name_before_elision(self) -> None:
+        name = "release-notes-\uff32\uff23\uff0d\uff18-staging-bundle"
+        chat = _meta("chat", cwd=f"/parent/{name}")
+        flow = _workflow("flow")
+        flow.primary_cwd = f"D:\\parent\\{name}"
+        prompt = _meta("prompt", prompts="rc-8")
+        sessions = [prompt, chat, flow]
+        labels = workflow_status_labels()
+        assert _ranked(sessions, "rc-8") == ["chat", "flow", "prompt"]
+        for query in ("rc-8", name):
+            normalized = presenter.normalize_query(query)
+            assert presenter.chat_match(chat, normalized).cells
+            assert presenter.workflow_match(flow, normalized, labels).cells
+            (row,) = build_session_rows([chat], query=query)
+            (workflow,) = build_workflow_rows([flow], query=query)
+            for item in (row, workflow):
+                assert item.cells["directory"] == elide_middle(name, 24)
+                assert "\uff32\uff23" not in item.cells["directory"]
+                assert item.matched and not item.prompt_only
+        assert _ranked(sessions, "parent") == []
+        assert _ranked(sessions, "…") == []
+        assert _ranked([_meta("real", cwd="/parent/real…ellipsis")], "…") == ["real"]
+
+    def test_shared_directory_is_elided_once_per_listing_after_ranking(self, monkeypatch) -> None:
         sessions = [
             _meta("aaa", title="project first", cwd="/work/shared-directory-name-that-is-very-long"),
             _meta("bbb", minutes_old=1, title="project second", cwd="/work/shared-directory-name-that-is-very-long"),
@@ -840,8 +863,12 @@ class TestRankSearchMatches:
 
         monkeypatch.setattr(presenter, "elide_middle", counting)
         assert _ranked(sessions, "project") == ["aaa", "bbb", "ccc", "ddd"]
+        assert calls == 0
+        assert len(build_session_rows(sessions, query="project")) == 4
         assert calls == 2
         assert _ranked(sessions, "project") == ["aaa", "bbb", "ccc", "ddd"]
+        assert calls == 2
+        assert len(build_session_rows(sessions, query="project")) == 4
         assert calls == 4
 
     def test_the_directory_cache_does_not_change_the_ranking(self, monkeypatch) -> None:
@@ -861,10 +888,12 @@ class TestRankSearchMatches:
 
         monkeypatch.setattr(presenter, "elide_middle", counting)
         assert _ranked(sessions, "alpha") == direct == ["aaa", "bbb", "ccc"]
+        assert calls == 0
+        assert len(build_session_rows(sessions, query="alpha")) == 3
         # The same directory name under a different parent reuses the same cut.
         assert calls == 2
 
-    def test_shared_directory_is_elided_once_across_chat_and_workflow(self, monkeypatch) -> None:
+    def test_mixed_ranking_skips_directory_elision(self, monkeypatch) -> None:
         chat = _meta("chat-a", title="alpha chat", cwd="/work/a-directory-name-longer-than-the-cap")
         workflow = _workflow("wf-a", title="alpha wf", input_text="alpha")
         workflow.primary_cwd = "/other/a-directory-name-longer-than-the-cap"
@@ -879,4 +908,4 @@ class TestRankSearchMatches:
         monkeypatch.setattr(presenter, "elide_middle", counting)
         sessions: list[SessionMeta] = [chat, workflow]
         assert _ranked(sessions, "alpha") == ["chat-a", "wf-a"]
-        assert calls == 1
+        assert calls == 0
